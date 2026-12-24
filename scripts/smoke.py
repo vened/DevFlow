@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from threading import Thread
 
+from probe_plan import probe_plan
+
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
 PLUGIN_ID = "devflow@devflow-local"
@@ -19,7 +21,7 @@ def require(ok, message):
         raise SystemExit(message)
 
 
-def inspect_server(exe, env, cwd):
+def inspect_server(exe, env, cwd, version):
     # Не открываем чат и не запускаем модель. Нужны только метаданные.
     proc = subprocess.Popen([exe, "app-server", "--listen", "stdio://"],
                             cwd=cwd, env=env, text=True, stdin=subprocess.PIPE,
@@ -53,7 +55,7 @@ def inspect_server(exe, env, cwd):
     thread = Thread(target=read, daemon=True)
     thread.start()
     try:
-        send(1, "initialize", {"clientInfo": {"name": "devflow_test", "version": "0.1.0"}})
+        send(1, "initialize", {"clientInfo": {"name": "devflow_test", "version": version}})
         send(None, "initialized", {})
         listing = send(2, "skills/list", {"cwds": [str(cwd)], "forceReload": True})
         detail = send(3, "plugin/read", {
@@ -97,7 +99,8 @@ def test(work):
     require(files(cache) == files(PLUGIN), "Состав установленного плагина отличается")
     version = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))["version"]
     require(result["version"] == version, "Установлена другая версия")
-    listing, detail = inspect_server(exe, env, cwd)
+    probe_plan(cache)
+    listing, detail = inspect_server(exe, env, cwd, version)
     summary = detail["summary"]
     require(summary["id"] == PLUGIN_ID and summary["enabled"] and summary["installed"],
             "Плагин не активен")

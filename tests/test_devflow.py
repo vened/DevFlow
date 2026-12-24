@@ -40,6 +40,12 @@ class PackageTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("recovery.md", result.stderr)
 
+    def test_plan_validator_is_required(self):
+        (self.plugin / "skills/task-planning/scripts/validate-plan.py").unlink()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("validate-plan.py", result.stderr)
+
     def test_no_missing_skill(self):
         (self.plugin / "skills/task-dev").rename(self.plugin / "moved")
         result = self.check()

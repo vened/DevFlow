@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from probe_plan import EXAMPLE, VALIDATOR
+
 try:
     import yaml
 except ImportError:
@@ -145,6 +147,8 @@ def main():
         require(found == SKILLS, skills, f"расхождение в списке навыков — {', '.join(sorted(found ^ SKILLS))}")
         for name in sorted(SKILLS):
             check_skill(skills / name, plugin)
+        for resource in (VALIDATOR, EXAMPLE):
+            require(read(plugin / resource).strip(), plugin / resource, "пустой файл")
     except (OSError, ValueError) as exc:
         sys.exit(f"Ошибка проверки DevFlow — {exc}")
     print(f"DevFlow {version} — проверено навыков {len(SKILLS)}")
