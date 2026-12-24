@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from threading import Thread
 
-from probe_plan import probe_plan
+from probe_plan import SKILLS, probe_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
@@ -105,7 +105,7 @@ def test(work):
     require(summary["id"] == PLUGIN_ID and summary["enabled"] and summary["installed"],
             "Плагин не активен")
     require(not listing["errors"], str(listing["errors"]))
-    expected = {"devflow:" + p.parent.name for p in (PLUGIN / "skills").glob("*/SKILL.md")}
+    expected = {"devflow:" + name for name in SKILLS}
     active = [s for s in listing["skills"] if s.get("pluginId") == PLUGIN_ID]
     for group in (detail["skills"], active):
         require(len(group) == len(expected) == 6 and {s["name"] for s in group} == expected,

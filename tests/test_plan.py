@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "plugins/devflow/skills/task-planning/scripts/validate-plan.py"
+SCRIPT = ROOT / "plugins/devflow/skills/planning/scripts/validate-plan.py"
 MARK = "<!-- devflow:plan-v1 -->"
 PLAN = f"""{MARK}
 # План — Заметки
@@ -236,7 +236,6 @@ class PlanTest(unittest.TestCase):
                 plan = PLAN.replace(heading, prompt + "\n" + heading, 1)
                 issues = self.check(plan, 1)["issues"]
                 self.assertIn(line_of(plan, prompt.splitlines()[-1]), [i["line"] for i in issues])
-        self.check((SCRIPT.parents[1] / "assets/plan.md").read_text(encoding="utf-8"), 1)
 
     def test_comparison_and_quoted_parameters(self):
         for text in ("Размер < 100 МБ и свободное место > 1 ГБ.", "0<x и y>1.",

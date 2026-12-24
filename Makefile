@@ -1,14 +1,14 @@
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-VALIDATOR := plugins/devflow/skills/task-planning/scripts/validate-plan.py
+VALIDATOR := plugins/devflow/skills/planning/scripts/validate-plan.py
 
-.PHONY: test check unit smoke package plan plans
+.PHONY: test check unit smoke package plan plans complete
 
 test: check unit smoke
 
-plan:
+plan complete:
 	@test -n "$$PLAN" || { echo 'Укажите путь в аргументе PLAN=...' >&2; exit 2; }
-	$(PYTHON) -B $(VALIDATOR) -- "$$PLAN"
+	$(PYTHON) -B $(VALIDATOR) $(if $(filter complete,$@),--complete) -- "$$PLAN"
 
 plans:
 	@set -e; for file in docs/tasks/*/plan.md; do \

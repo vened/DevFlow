@@ -28,29 +28,29 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_no_standalone_prompt(self):
-        path = self.plugin / "skills/task-review/agents/openai.yaml"
+        path = self.plugin / "skills/review/agents/openai.yaml"
         path.write_text(path.read_text().replace("$devflow:", "$"))
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("default_prompt", result.stderr)
 
     def test_no_broken_reference(self):
-        (self.plugin / "skills/task-release/references/recovery.md").unlink()
+        (self.plugin / "skills/release/references/recovery.md").unlink()
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("recovery.md", result.stderr)
 
     def test_plan_validator_is_required(self):
-        (self.plugin / "skills/task-planning/scripts/validate-plan.py").unlink()
+        (self.plugin / "skills/planning/scripts/validate-plan.py").unlink()
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("validate-plan.py", result.stderr)
 
     def test_no_missing_skill(self):
-        (self.plugin / "skills/task-dev").rename(self.plugin / "moved")
+        (self.plugin / "skills/dev").rename(self.plugin / "moved")
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("task-dev", result.stderr)
+        self.assertIn("dev", result.stderr)
 
     def test_no_credentials_file(self):
         (self.plugin / ".env").touch()

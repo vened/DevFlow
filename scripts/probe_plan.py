@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверяет валидатор из поставки на примере из той же версии DevFlow."""
+"""Проверяет валидатор из поставки на примерах из той же версии DevFlow."""
 
 import argparse
 import json
@@ -9,9 +9,27 @@ import subprocess
 import sys
 import tempfile
 
-PLANNING = Path("skills/task-planning")
+SKILLS = {"architecture", "discovery", "planning", "dev", "review", "release"}
+PLANNING = Path("skills/planning")
 VALIDATOR = PLANNING / "scripts/validate-plan.py"
 EXAMPLE = PLANNING / "references/plan-format.md"
+
+
+def verify(script, path, *, final=False, errors=(), confirmed=0):
+    flags = ["--complete"] if final else []
+    proc = subprocess.run([sys.executable, "-I", "-B", "-S", script, "--json", *flags, path],
+                          cwd=path.parent, capture_output=True, encoding="utf-8", timeout=10)
+    code = 1 if errors else 0
+    if proc.returncode != code:
+        raise SystemExit(f"{script} — ожидался код {code}, получен {proc.returncode}. "
+                         f"{proc.stdout}{proc.stderr}")
+    data = json.loads(proc.stdout)
+    issues = {issue["code"] for issue in data["issues"]}
+    coverage = {"total": 3, "checked": 3 if final else 0, "confirmed": confirmed}
+    if (data["result"] != ("invalid" if errors else "valid") or issues != set(errors)
+            or data["complete"] is not (final and not errors)
+            or data["coverage"] != coverage):
+        raise SystemExit(f"{script} — неверная диагностика для {flags}, {errors}. {proc.stdout}")
 
 
 def probe_plan(plugin):
@@ -21,27 +39,32 @@ def probe_plan(plugin):
         raise SystemExit(f"{script} — валидатор отличается от проверяемого исходника")
 
     reference = (plugin / EXAMPLE).read_text(encoding="utf-8")
-    match = re.search(r"^```markdown\n(.*?)^```$", reference, re.M | re.S)
-    if not match or match[1].count("R2 · F2") != 1:
-        raise SystemExit(f"{plugin / EXAMPLE} — нужен пример с одним критерием R2 · F2")
-    example = match[1]
-    # Оба ID существуют, но у F1 в основании только R1.
-    broken = example.replace("R2 · F2", "R2 · F1")
+    blocks = re.findall(r"^```markdown\n(.*?)^```$", reference, re.M | re.S)
+    if len(blocks) < 2:
+        raise SystemExit(f"{plugin / EXAMPLE} — нужны примеры плана и журнала")
+    ready, evidence = blocks[:2]
+    broken = ready.replace("C3 · R2 · F2", "C3 · R2 · F1")
+    done = re.sub(r"^ready$", "done", ready, flags=re.M).replace("- [ ] ", "- [x] ")
+    partial, removed = re.subn(r"^- Доказательство C2 · R1 · F2 · .*?$", "", evidence, flags=re.M)
+    if broken == ready or removed != 1:
+        raise SystemExit(f"{plugin / EXAMPLE} — проверьте примеры C2 и C3")
+
     with tempfile.TemporaryDirectory(prefix="devflow-plan-") as tmp:
         path = Path(tmp) / "plan.md"
-        for text, code, result in ((example, 0, "valid"), (broken, 1, "invalid")):
-            path.write_text(text, encoding="utf-8")
-            proc = subprocess.run([sys.executable, "-I", "-B", "-S", script, "--json", path],
-                                  cwd=tmp, capture_output=True, encoding="utf-8", timeout=10)
-            if proc.returncode != code:
-                raise SystemExit(f"{script} — ожидался код {code}, получен {proc.returncode}. "
-                                 f"{proc.stdout}{proc.stderr}")
-            data = json.loads(proc.stdout)
-            issues = {issue["code"] for issue in data["issues"]}
-            expected = {"mismatch", "uncovered"} if code else set()
-            if data["result"] != result or issues != expected:
-                raise SystemExit(f"{script} — неверная диагностика для {result}. {proc.stdout}")
-    print("Проверка плана — пример принят, подмена фазы обнаружена")
+        journal = path.with_name("what_done.md")
+        journal.write_text("", encoding="utf-8")
+        path.write_text(ready, encoding="utf-8")
+        verify(script, path)
+        # Оба ID существуют, но у F1 в основании только R1.
+        path.write_text(broken, encoding="utf-8")
+        verify(script, path, errors=("mismatch", "uncovered"))
+
+        path.write_text(done, encoding="utf-8")
+        journal.write_text(evidence, encoding="utf-8")
+        verify(script, path, final=True, confirmed=3)
+        journal.write_text(partial, encoding="utf-8")
+        verify(script, path, final=True, errors=("missing_evidence",), confirmed=2)
+    print("Примеры ready и done приняты, подмена фазы и пропуск доказательства обнаружены")
 
 
 if __name__ == "__main__":

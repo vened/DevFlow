@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only validator for the DevFlow plan-v1 Markdown convention (Python 3.9+)."""
+"""Read-only validator for the DevFlow plan-v1 and plan-v2 Markdown convention (Python 3.9+)."""
 
 import argparse
 from dataclasses import dataclass, field
@@ -11,6 +11,8 @@ from typing import Optional
 
 
 MARKER = "<!-- devflow:plan-v1 -->"
+MARKER_V2 = "<!-- devflow:plan-v2 -->"
+CID = r"C[1-9][0-9]*"
 STATUSES = ("draft", "ready", "in_progress", "blocked", "done")
 RID = r"R[1-9][0-9]*"
 FID = r"F[1-9][0-9]*"
@@ -24,7 +26,16 @@ PROMPT = re.compile(r"(?<!\w)<(?:[^\W\d_][^<>]*|\.{3}|…)>")
 INLINE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<https?://[^<>\s]+>|<!--")
 
 
-def visible_lines(lines):
+def mask_literals(text):
+    """Hide separators and parameters inside inline code without moving offsets."""
+    return INLINE.sub(lambda match: "_" * len(match[0]), text)
+
+
+def plain_label(text):
+    return re.sub(r"^[\W_]+|[\W_]+$", "", text)
+
+
+def visible_lines(lines, *, keep_literals=False):
     """Keep original positions. Samples inside code fences and comments are inert."""
     fence = None
     comment = False
@@ -60,7 +71,7 @@ def visible_lines(lines):
             if token[0] == "<!--":
                 comment = True
             else:
-                parts.append("код")
+                parts.append(token[0] if keep_literals else "код")
         text = "".join(parts).strip()
         if text:
             yield number, text
@@ -77,7 +88,11 @@ class Phase:
 
 
 class Plan:
-    def __init__(self):
+    def __init__(self, path=None):
+        self.path = path
+        self.v2 = False
+        self.require_complete = False
+        self.criteria = {}
         self.issues = []
         self.status = None
         self.requirements = {}
@@ -86,12 +101,21 @@ class Plan:
         self.sections = {}
         self.title = None
 
-    def issue(self, line, code, message):
-        self.issues.append({"line": line, "code": code, "message": message})
+    def issue(self, line, code, message, *, path=None):
+        source = path or self.path
+        self.issues.append({"path": str(source) if source else None,
+                            "line": line, "code": code, "message": message})
+
+    def coverage(self):
+        if not self.v2:
+            return None
+        checked = [item for item in self.links if item["checked"]]
+        confirmed = sum(1 for item in checked if item["evidence"] and item["evidence"]["status"] == "pass")
+        return {"total": len(self.links), "checked": len(checked), "confirmed": confirmed}
 
     def content(self, line, text, label):
-        value = LABEL.sub("", text.strip())
-        if not any(char.isalnum() for char in value) or EMPTY.fullmatch(value):
+        value = plain_label(LABEL.sub("", text.strip()))
+        if not value or EMPTY.fullmatch(value):
             self.issue(line, "empty", f"{label} — заполните поле вместо подсказки.")
             return False
         return True
@@ -99,8 +123,17 @@ class Plan:
     def read(self, lines):
         section = None
         active = None
-        for line, text in visible_lines(lines):
-            if PROMPT.search(text):
+        for line, text in visible_lines(lines, keep_literals=self.v2):
+            acceptance = section in ("Критерии приёмки", "Требования и приёмка")
+            if self.v2 and not acceptance and re.match(r"- \[[ xX]\]\s+C\d+\s*·", text):
+                self.issue(line, "criterion", "Перенесите критерий C · R · F в раздел приёмки.")
+            checklists = self.v2 and (acceptance or section in ("Фазы", "Финальные проверки"))
+            if checklists and re.match(r"^(?:\d+[.)]\s*|[-*+]\s+)?\[[ xX]\]", text) and not CHECK.fullmatch(text):
+                self.issue(line, "checkbox", "Используйте ненумерованный пункт «- [ ] текст».")
+            outside = mask_literals(text)
+            if checklists and re.search(r"(?:[-*+]|\d+[.)])\s+\[[ xX]\]", outside[1:]):
+                self.issue(line, "checkbox", "Каждый пункт с флажком должен начинаться с новой строки.")
+            if PROMPT.search(outside):
                 self.issue(line, "placeholder", "Замените подсказку шаблона или удалите необязательное поле.")
             if re.match(r"^#\s", text):
                 if self.title:
@@ -190,24 +223,39 @@ class Plan:
         self.content(line, body, rid)
 
     def check_done(self, line, checked, label):
-        if self.status == "done" and not checked:
-            self.issue(line, "unfinished", f"При done остался открытым пункт «{label}».")
+        if (self.status == "done" or self.require_complete) and not checked:
+            self.issue(line, "unfinished", f"Остался открытым пункт «{label}».")
 
     def acceptance(self, combined):
         name = "Требования и приёмка" if combined else "Критерии приёмки"
+        prefix = rf"(?P<criterion>{CID})\s*·\s*" if self.v2 else ""
+        pattern = re.compile(
+            rf"- \[(?P<mark>[ xX])\] {prefix}(?P<rid>{RID})\s*·\s*(?P<fid>{FID})\s*—\s*(?P<body>.*)"
+        )
         for line, text in self.section(name):
-            match = re.fullmatch(rf"- \[([ xX])\] ({RID})\s*·\s*({FID})\s*—\s*(.*)", text)
+            match = pattern.fullmatch(text)
             if not match:
-                if text.startswith(("-", "*", "+")) or re.match(r"(?:\[.\]\s*)?R[0-9]", text):
-                    self.issue(line, "criterion", "Используйте «- [ ] R1 · F1 — критерий и проверка».")
+                if text.startswith(("-", "*", "+")) or re.match(r"(?:\[.\]\s*)?[CR][0-9]", text):
+                    ids = "C1 · R1 · F1" if self.v2 else "R1 · F1"
+                    self.issue(line, "criterion", f"Используйте «- [ ] {ids} — критерий и проверка».")
                 continue
-            mark, rid, fid, body = match.groups()
+            rid, fid, body = match["rid"], match["fid"], match["body"]
             if combined:
                 self.requirement(line, rid, body)
             else:
                 self.content(line, body, f"Приёмка {rid} · {fid}")
-            self.links.append({"requirement": rid, "phase": fid, "line": line, "checked": mark != " "})
-            self.check_done(line, mark != " ", f"{rid} · {fid}")
+            link = {"requirement": rid, "phase": fid, "line": line, "checked": match["mark"] != " "}
+            if self.v2:
+                cid = match["criterion"]
+                link.update(criterion=cid, evidence=None)
+                if cid in self.criteria:
+                    prior = self.criteria[cid]["line"]
+                    self.issue(line, "duplicate", f"Критерий {cid} уже объявлен на строке {prior}.")
+                else:
+                    self.criteria[cid] = link
+            self.links.append(link)
+            label = f"{rid} · {fid}"
+            self.check_done(line, link["checked"], f"{link['criterion']} · {label}" if self.v2 else label)
         if not self.links:
             self.issue(self.sections.get(name, (1,))[0], "criterion", "Нет критериев приёмки R · F.")
 
@@ -319,43 +367,131 @@ class Plan:
                     stack.append((dep, iter(self.phases[dep].dependencies)))
 
 
-def validate(path, strict):
-    plan = Plan()
+RECORD = re.compile(
+    rf"- Доказательство ({CID})\s*·\s*({RID})\s*·\s*({FID})\s*·\s*"
+    r"(pass|fail|blocked|revoked)\s+—\s+(.+)"
+)
+RECORD_START = re.compile(r"^(?:(?:[-*+]|\d+[.)])\s*)?Доказательство\s+(?:[CС]\s*\d|[^·]*·)", re.I)
+JOINED = re.compile(r"-\s*Доказательство\s+[CС]\d+\s*·", re.I)
+GENERIC = re.compile(r"(?:todo|tbd|ok|ок|pass|готово|успех|проверено|всё работает|все работает)[.!]?", re.I)
+
+
+def substantive(value):
+    """Reject blank fields, leftover prompts and bare assertions."""
+    clean = plain_label(value)
+    return bool(clean and not GENERIC.fullmatch(clean) and not PROMPT.search(mask_literals(value)))
+
+
+def read_evidence(plan, journal, lines):
+    # A later attempt supersedes an earlier one, even when it fails.
+    for number, text in visible_lines(lines, keep_literals=True):
+        if not RECORD_START.match(text):
+            continue
+        row = RECORD.fullmatch(text)
+        if not row:
+            plan.issue(number, "evidence_format",
+                       "Нужна запись «- Доказательство C1 · R1 · F1 · pass — проверка → результат».",
+                       path=journal)
+            continue
+        cid, rid, fid, status, body = row.groups()
+        link = plan.criteria.get(cid)
+        if link is None:
+            plan.issue(number, "unknown", f"В плане нет критерия {cid}.", path=journal)
+            continue
+        link["evidence"] = None
+        if (rid, fid) != (link["requirement"], link["phase"]):
+            plan.issue(number, "evidence_mismatch",
+                       f"Для {cid} в плане указана пара {link['requirement']} · {link['phase']}, "
+                       f"получена {rid} · {fid}.", path=journal)
+            continue
+        outside = mask_literals(body)
+        if JOINED.search(outside):
+            plan.issue(number, "evidence_format", f"{cid} — каждая попытка должна быть на новой строке.",
+                       path=journal)
+            continue
+        separator = outside.find(" → ")
+        check, result = body[:separator], body[separator + 3:]
+        if separator < 0 or not substantive(check) or not substantive(result):
+            plan.issue(number, "evidence_content",
+                       f"{cid} — укажите конкретную проверку и наблюдаемый результат через « → ».",
+                       path=journal)
+            continue
+        link["evidence"] = {"line": number, "status": status, "check": check.strip(), "result": result.strip()}
+
+    for link in plan.links:
+        if not link["checked"]:
+            continue
+        evidence = link["evidence"]
+        if not evidence or evidence["status"] != "pass":
+            reason = (f"Последняя запись в {journal.name} на строке {evidence['line']} "
+                      f"имеет исход {evidence['status']}." if evidence else f"Нет записи в {journal.name}.")
+            ids = f"{link['criterion']} · {link['requirement']} · {link['phase']}"
+            plan.issue(link["line"], "missing_evidence", f"{ids} отмечен без подтверждения. {reason}")
+
+
+def validate(path, strict, complete):
+    plan = Plan(path)
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError) as exc:
         plan.issue(1, "read", f"Не удалось прочитать план в UTF-8. {exc}")
         return plan, 2
     first = next((text.strip() for text in lines if text.strip()), "")
-    if first != MARKER:
+    plan.v2 = first == MARKER_V2
+    plan.require_complete = complete and plan.v2
+    if first != MARKER and not plan.v2:
         if first.startswith("<!-- devflow:plan"):
-            plan.issue(1, "format", f"Версия разметки не поддерживается. Ожидается {MARKER}")
+            plan.issue(1, "format", f"Версия разметки не поддерживается. Ожидается {MARKER_V2} или {MARKER}")
             return plan, 1
         if not strict:
-            plan.issue(1, "legacy", "Нет метки plan-v1. Нужна ручная сверка или явный запуск --strict.")
+            plan.issue(1, "legacy", "Нет метки плана. Нужна ручная сверка или проверка структуры v1 с --strict.")
             return plan, 3
     plan.read(lines)
     plan.structure()
     plan.relations()
     plan.cycles()
-    plan.issues.sort(key=lambda i: i["line"])
+    if plan.v2:
+        journal = path.with_name("what_done.md")
+        try:
+            records = journal.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError) as exc:
+            plan.issue(1, "read", f"Не удалось прочитать журнал в UTF-8. {exc}", path=journal)
+            return plan, 2
+        read_evidence(plan, journal, records)
+        if complete and plan.status != "done":
+            line = plan.sections.get("Статус", (1,))[0]
+            plan.issue(line, "incomplete", "Для завершения нужны статус done, все отметки и подтверждения.")
+    elif complete and not plan.issues:
+        plan.issue(1, "legacy", "План v1. Доказательства нужно сверить вручную.")
+        return plan, 3
+    plan.issues.sort(key=lambda i: (i["path"], i["line"]))
     return plan, int(bool(plan.issues))
 
 
 def report(path, plan, code, as_json):
+    complete = plan.v2 and code == 0 and plan.status == "done"
+    coverage = plan.coverage()
     if as_json:
         print(json.dumps({
             "path": str(path) if path is not None else None, "result": ("valid", "invalid", "error", "legacy")[code],
             "status": plan.status, "requirements": list(plan.requirements), "phases": list(plan.phases),
-            "links": plan.links, "issues": plan.issues,
+            "links": plan.links, "issues": plan.issues, "complete": complete, "coverage": coverage,
         }, ensure_ascii=False))
-    elif code:
+        return
+    if code:
         for issue in plan.issues:
-            print(f"{path}:{issue['line']} [{issue['code']}] {issue['message']}", file=sys.stderr)
+            print(f"{issue['path']}:{issue['line']} [{issue['code']}] {issue['message']}", file=sys.stderr)
     else:
         print(f"{path} — структура и связи корректны ({plan.status}). "
               f"Требований {len(plan.requirements)}, фаз {len(plan.phases)}, "
               f"критериев {len(plan.links)}.")
+    if coverage is not None:
+        print(f"Подтверждено {coverage['confirmed']} из {coverage['total']}, "
+              f"отмечено {coverage['checked']}. "
+              + ("Выполнение подтверждено по журналу." if complete else "Завершение не подтверждено."),
+              file=sys.stderr if code else sys.stdout)
+    elif not code:
+        print("План v1. Доказательства требуют ручной сверки.")
 
 
 class Parser(argparse.ArgumentParser):
@@ -369,12 +505,13 @@ class Parser(argparse.ArgumentParser):
 
 
 def main():
-    parser = Parser(allow_abbrev=False, description="Сверить структуру и пары R · F в плане DevFlow.")
+    parser = Parser(allow_abbrev=False, description="Проверить структуру плана и доказательства из соседнего what_done.md.")
     parser.add_argument("path", type=Path, help="путь к plan.md")
+    parser.add_argument("--complete", action="store_true", help="потребовать done и доказательства по всем критериям v2")
     parser.add_argument("--strict", action="store_true", help="применять v1 и без метки")
     parser.add_argument("--json", action="store_true", help="вывести один JSON-объект")
     args = parser.parse_args()
-    plan, code = validate(args.path, args.strict)
+    plan, code = validate(args.path, args.strict, args.complete)
     report(args.path, plan, code, args.json)
     return code
 

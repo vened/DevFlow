@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from probe_plan import EXAMPLE, VALIDATOR
+from probe_plan import EXAMPLE, SKILLS, VALIDATOR
 
 try:
     import yaml
@@ -17,7 +17,6 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
-SKILLS = {"architecture", "task-discovery", "task-planning", "task-dev", "task-review", "task-release"}
 SECRET = re.compile(
     r"^\.(?:env(?:\..*)?|netrc|npmrc|pypirc|ssh|aws|git)$|^id_(?:rsa|dsa|ecdsa|ed25519)$"
     r"|(?:^|[-_.])(?:credentials?|secrets?|tokens?|passwords?)(?:$|[-_.])|\.(?:key|pem|p8|p12|pfx|kdbx)$",
