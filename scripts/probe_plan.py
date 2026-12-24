@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверяет валидатор из поставки на примерах из той же версии DevFlow."""
+"""Проверяет CLI из поставки на примерах из той же версии DevFlow."""
 
 import argparse
 import json
@@ -13,20 +13,30 @@ SKILLS = {"architecture", "discovery", "planning", "dev", "review", "release"}
 PLANNING = Path("skills/planning")
 VALIDATOR = PLANNING / "scripts/validate-plan.py"
 SCOPE = PLANNING / "scripts/scope.py"
+RUN_CHECK = PLANNING / "scripts/run-check.py"
+PLANNING_SCRIPTS = (
+    VALIDATOR, SCOPE, RUN_CHECK,
+    PLANNING / "scripts/runs.py", PLANNING / "scripts/workspace.py", PLANNING / "scripts/execute.py",
+)
+SCRIPTS = (*PLANNING_SCRIPTS, Path("skills/architecture/scripts/validate-registry.py"))
 EXAMPLE = PLANNING / "references/plan-format.md"
 
 
-def invoke(script, path, *flags, code=0):
-    proc = subprocess.run([sys.executable, "-I", "-B", "-S", script, "--json", *flags, path],
-                          cwd=path.parent, capture_output=True, encoding="utf-8", timeout=10)
+def call_json(script, cwd, *args, code):
+    proc = subprocess.run([sys.executable, "-I", "-S", "-B", script, *args],
+                          cwd=cwd, capture_output=True, encoding="utf-8", timeout=10)
     if proc.returncode != code:
-        raise SystemExit(f"{script} {flags} — ожидался код {code}, получен {proc.returncode}. "
+        raise SystemExit(f"{script} {args} — ожидался код {code}, получен {proc.returncode}. "
                          f"{proc.stdout}{proc.stderr}")
-    data = json.loads(proc.stdout)
+    return json.loads(proc.stdout)
+
+
+def invoke(script, path, *flags, code=0):
+    data = call_json(script, path.parent, "--json", *flags, path, code=code)
     if (data["result"] != ("invalid" if code else "valid")
             or bool(data["issues"]) != bool(code)
             or data["complete"] is not ("--complete" in flags and not code)):
-        raise SystemExit(f"{script} — неверный результат для {flags}. {proc.stdout}")
+        raise SystemExit(f"{script} — неверный результат для {flags}. {data}")
     return data
 
 
@@ -41,6 +51,10 @@ def verify(script, path, *, final=False, errors=(), confirmed=0):
         raise SystemExit(f"{script} — неверная диагностика для {flags}, {errors}. {data}")
     if not errors and [item["criterion"] for item in data["final_checks"]] != ["C3"]:
         raise SystemExit(f"{script} — пример должен ссылаться на C3 в финале")
+
+
+def finished(ready):
+    return re.sub(r"^ready$", "done", ready, flags=re.M).replace("- [ ] ", "- [x] ")
 
 
 def probe_scope(script, path, ready, done, evidence):
@@ -104,10 +118,59 @@ def probe_scope(script, path, ready, done, evidence):
         raise SystemExit(f"{script} — свежий pass v2 по C1 должен восстановить все 3 подтверждения")
 
 
+def probe_run(plugin, path, ready, partial):
+    script = plugin / VALIDATOR
+    ready = (ready.replace("devflow:plan-v2", "devflow:plan-v3")
+             .replace("C2 · R1 · F2 — ", "C2 · R1 · F2 — [run] "))
+    path.write_text(ready, encoding="utf-8")
+    journal = path.with_name("what_done.md")
+    journal.write_text("", encoding="utf-8")
+    scope = invoke(script, path, "--init-scope", "--source", "Проверка поиска из поставки")["scope"]
+    journal.write_text(partial.replace("· pass —", "· v1 · pass —"), encoding="utf-8")
+    example = path.with_name("example.py")
+    source = ('import sys\n'
+              'query = sys.argv[1] if len(sys.argv) > 1 else "ЛАН"\n'
+              'found = [s for s in ["Дом", "Планы"] if query.casefold() in s.casefold()]\n'
+              'sys.exit(0 if found == ["Планы"] else 1)\n')
+    example.write_text(source, encoding="utf-8")
+
+    def run(*args, code=0):
+        plan = path.read_bytes()
+        before = journal.read_bytes()
+        result = call_json(plugin / RUN_CHECK, path.parent, path, "--criterion", "C2",
+                           "--input", example.name, "--scope-head", scope["head"], "--json",
+                           "--", sys.executable, "-B", example.name, *args, code=code)
+        if result["result"] != ("fail" if code else "pass") or result["exit_code"] != code:
+            raise SystemExit(f"{RUN_CHECK} — неверный результат команды для C2")
+        after = journal.read_bytes()
+        if (path.read_bytes() != plan or not after.startswith(before)
+                or len(after[len(before):].strip().splitlines()) != 1):
+            raise SystemExit(f"{RUN_CHECK} — ожидалась одна новая строка журнала без правок плана")
+
+    run()
+    path.write_text(finished(ready), encoding="utf-8")
+    flags = ("--require-run", "C2", "--complete")
+    invoke(script, path, *flags)
+    example.write_text(source.replace("ЛАН", "ДОМ"), encoding="utf-8")
+    stale = invoke(script, path, *flags, code=1)
+    if not any(issue["code"] == "stale_run" for issue in stale["issues"]):
+        raise SystemExit(f"{script} — не обнаружена подмена example.py")
+
+    example.write_text(source, encoding="utf-8")
+    invoke(script, path, *flags)
+    run("ДОМ", code=1)
+    failed = invoke(script, path, *flags, code=1)
+    if failed["coverage"]["confirmed"] != 2:
+        raise SystemExit(f"{script} — неудачная команда должна отменить подтверждение C2")
+    run()
+    if invoke(script, path, *flags)["coverage"]["confirmed"] != 3:
+        raise SystemExit(f"{script} — успешный повтор не восстановил подтверждение C2")
+
+
 def probe_plan(plugin):
     plugin = plugin.resolve()
     source = Path(__file__).resolve().parents[1] / "plugins/devflow"
-    for resource in (VALIDATOR, SCOPE):
+    for resource in PLANNING_SCRIPTS:
         target = (plugin / resource).resolve()
         original = source / resource
         if (not target.is_relative_to(plugin) or not target.is_file()
@@ -121,7 +184,7 @@ def probe_plan(plugin):
         raise SystemExit(f"{plugin / EXAMPLE} — нужны примеры плана и журнала")
     ready, evidence = blocks[:2]
     broken = ready.replace("C3 · R2 · F2", "C3 · R2 · F1")
-    done = re.sub(r"^ready$", "done", ready, flags=re.M).replace("- [ ] ", "- [x] ")
+    done = finished(ready)
     partial, removed = re.subn(r"^- Доказательство C2 · R1 · F2 · .*?$", "", evidence, flags=re.M)
     if broken == ready or removed != 1:
         raise SystemExit(f"{plugin / EXAMPLE} — проверьте примеры C2 и C3")
@@ -152,6 +215,9 @@ def probe_plan(plugin):
         verify(script, path, final=True, errors=("requirement",), confirmed=3)
         probe_scope(script, path, ready, done, evidence)
     print("Примеры v2 проверены. В v3 обнаружены подмена C2 и отступ перед fail, поздний pass v1 не отменил fail v2 по C1.")
+    with tempfile.TemporaryDirectory(prefix="devflow-run-") as tmp:
+        probe_run(plugin, Path(tmp) / "plan.md", ready, partial)
+    print("Запуск C2 подтверждён. Подмена example.py и неуспех команды сорвали приёмку, повтор её восстановил.")
 
 
 if __name__ == "__main__":

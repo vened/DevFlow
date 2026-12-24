@@ -119,6 +119,8 @@ class Plan:
         self.criterion_text = {}
         self.final_text = {}
         self.require_complete = False
+        self.required_runs = set()
+        self.run_hashes = {}
         self.criteria = {}
         self.issues = []
         self.status = None
@@ -297,6 +299,9 @@ class Plan:
             if self.v2:
                 cid = match["criterion"]
                 link.update(criterion=cid, evidence=None)
+                if self.v3 and body.startswith("[run]"):
+                    self.required_runs.add(cid)
+                    self.content(line, body[5:].strip(), cid)
                 if cid in self.criteria:
                     prior = self.criteria[cid]["line"]
                     self.issue(line, "duplicate", f"Критерий {cid} уже объявлен на строке {prior}.")
@@ -450,8 +455,9 @@ RECORD = re.compile(
 # newline or extra punctuation must not silently preserve an earlier pass.
 ATTEMPT = re.compile(r"(?:^|[-*+]|\d+[.)])\s*Доказательство\s*[:—-]?\s*"
                      r"(?:[CС]\s*(\d+)|(?=[^·]*·))", re.I)
+AUTO = re.compile(rf"- Доказательство {CID} · {RID} · {FID} · v[0-9]+ · auto — ")
 TRIPLE = re.compile(r"\b[CС](\d+)\s*·\s*R\d+\s*·\s*F\d+\s*·\s*"
-                    r"(?:v\d+\s*·\s*)?(?:pass|fail|blocked|revoked)\b", re.I)
+                    r"(?:v\d+\s*·\s*)?(?:pass|fail|blocked|revoked|auto)\b", re.I)
 GENERIC = re.compile(r"(?:todo|tbd|ok|ок|pass|готово|успех|проверено|всё работает|все работает)[.!]?", re.I)
 
 
@@ -466,35 +472,67 @@ def read_evidence(plan, journal, lines, history=None):
     def journal_issue(line, code, message):
         plan.issue(line, code, message, path=journal)
 
+    runs = None
+    seen = set()
+    invalid = set()
+
+    def reject_run(number):
+        raw = lines[number - 1]
+        invalid.update(re.findall(r'(?:Доказательство |"criterion":")(C[0-9]+)', raw))
+        journal_issue(number, "invalid_run", "Не удалось проверить запись запуска, её место или версию.")
+
+    # A generated record cannot be quoted out to hide a later failure.
+    reserved = {i for i, raw in enumerate(lines, 1)
+                if plan.v3 and '"run_id":' in raw and '"journal_hash":' in raw
+                and '"workspace_digest":' in raw and '"criterion_revision":' in raw
+                and 'Доказательство' in raw and '"run_id":' in mask_literals(raw)}
     for number, text in visible_lines(lines, keep_literals=True, strict_indent=plan.v3, on_unclosed=journal_issue):
-        row = RECORD.fullmatch(text)
-        outside = mask_literals(row[6] if row else text)
-        damaged = {"C" + digits for pattern in (ATTEMPT, TRIPLE) for digits in pattern.findall(outside)}
-        if row and ((row[4] and not plan.v3) or (plan.v3 and lines[number - 1][0].isspace())):
-            damaged.add(row[1])
-        if damaged:
-            if row:
+        data = None
+        if plan.v3 and (number in reserved or AUTO.match(text)):
+            reserved.discard(number)
+            try:
+                if runs is None:
+                    runs = run_path(str(Path(__file__).resolve().with_name("runs.py")))
+                data = runs["parse"](lines[number - 1], history, number, seen)
+            except (ValueError, KeyError, TypeError, RecursionError, OverflowError, ImportError, OSError):
+                reject_run(number)
+                continue
+            cid, rid, fid = data["criterion"], data["requirement"], data["phase"]
+            revision, status = data["criterion_revision"], data["result"]
+            link = plan.criteria.get(cid)
+            check, result = runs["encode"](data["command"]), runs["summary"](data)
+        else:
+            row = RECORD.fullmatch(text)
+            outside = mask_literals(row[6] if row else text)
+            damaged = {"C" + digits for pattern in (ATTEMPT, TRIPLE) for digits in pattern.findall(outside)}
+            if plan.v3 and re.fullmatch(r"- Доказательство(?: [CС])?", text, re.I):
+                journal_issue(number, "evidence_format", "Незавершённая запись доказательства.")
+                continue
+            if row and ((row[4] and not plan.v3) or (plan.v3 and lines[number - 1][0].isspace())):
                 damaged.add(row[1])
-            for cid in damaged & plan.criteria.keys():
-                plan.criteria[cid]["evidence"] = None
-            version = "v1 · " if plan.v3 else ""
-            journal_issue(number, "evidence_format", "Каждую попытку запишите отдельной строкой без отступа "
-                          f"«- Доказательство C1 · R1 · F1 · {version}pass — проверка → результат».")
-            continue
-        if not row:
-            continue
-        cid, rid, fid, version, status, body = row.groups()
-        revision = int(version or 1)
-        link = plan.criteria.get(cid)
-        separator = outside.find(" → ")
-        check, result = body[:separator], body[separator + 3:]
-        if separator < 0 or not substantive(check) or not substantive(result):
-            if link:
-                link["evidence"] = None
-            plan.issue(number, "evidence_content",
-                       f"{cid} — укажите конкретную проверку и наблюдаемый результат через « → ».",
-                       path=journal)
-            continue
+            if damaged:
+                if row:
+                    damaged.add(row[1])
+                for cid in damaged & plan.criteria.keys():
+                    plan.criteria[cid]["evidence"] = None
+                version = "v1 · " if plan.v3 else ""
+                journal_issue(number, "evidence_format", "Каждую попытку запишите отдельной строкой без отступа "
+                              f"«- Доказательство C1 · R1 · F1 · {version}pass — проверка → результат».")
+                continue
+            if not row:
+                continue
+            cid, rid, fid, version, status, body = row.groups()
+            revision = int(version or 1)
+            link = plan.criteria.get(cid)
+            separator = outside.find(" → ")
+            check, result = body[:separator], body[separator + 3:]
+            if separator < 0 or not substantive(check) or not substantive(result):
+                if link:
+                    link["evidence"] = None
+                plan.issue(number, "evidence_content",
+                           f"{cid} — укажите конкретную проверку и наблюдаемый результат через « → ».",
+                           path=journal)
+                continue
         if history and history.historical(plan, journal, number, cid, rid, fid, revision, status):
             continue
         if link is None:
@@ -506,14 +544,52 @@ def read_evidence(plan, journal, lines, history=None):
                        f"Для {cid} в плане указана пара {link['requirement']} · {link['phase']}, "
                        f"получена {rid} · {fid}.", path=journal)
             continue
-        link["evidence"] = {"line": number, "status": status, "check": check.strip(), "result": result.strip()}
+        evidence = {"line": number, "status": status, "check": check.strip(), "result": result.strip()}
+        link["evidence"] = evidence
         if plan.v3:
-            link["evidence"]["revision"] = revision
+            evidence.update(revision=revision, source="manual")
+            if data:
+                plan.required_runs.add(cid)
+                evidence.update(source="run", run=data)
 
+    for number in sorted(reserved):
+        reject_run(number)
+    for cid in invalid & plan.criteria.keys():
+        plan.criteria[cid]["evidence"] = None
+    check_evidence(plan, journal, history, runs)
+
+
+def check_evidence(plan, journal, history, runs):
+    """Only the current pass needs a fresh snapshot. Prior failures remain in the journal."""
     for link in plan.links:
+        evidence = link["evidence"]
+        cid = link["criterion"]
+        if plan.v3:
+            link["require_run"] = cid in plan.required_runs
+        if cid in plan.run_hashes and (not evidence
+                or evidence.get("run", {}).get("hash") != plan.run_hashes[cid]):
+            plan.issue(link["line"], "run_hash", f"{cid} — последняя запись не совпадает с заданным хешем запуска.")
+            if evidence and evidence["status"] == "pass":
+                evidence["status"] = "run_hash"
+            continue
+        if evidence and evidence["status"] == "pass" and cid in plan.required_runs:
+            if evidence["source"] != "run":
+                evidence["status"] = "run_required"
+                if link["checked"]:
+                    plan.issue(link["line"], "run_required", f"{cid} — требуется успешный запуск run-check.py.")
+                continue
+            data = evidence["run"]
+            changed, unreadable = runs["differences"](plan.path, data["inputs"], data["files"])
+            if changed:
+                history.stale.add(cid)
+                evidence.update(status="stale", changed_inputs=changed, input_error=unreadable)
+                if link["checked"]:
+                    why = "не удалось сверить" if unreadable else "изменены"
+                    plan.issue(link["line"], "stale_run", f"{cid} — повторите запуск, {why} "
+                               + runs["encode"](changed) + ".")
+                continue
         if not link["checked"]:
             continue
-        evidence = link["evidence"]
         if history and link["criterion"] in history.stale:
             plan.issue(link["line"], "stale_evidence", f"{link['criterion']} — после изменения условий "
                        "повторите проверку и укажите фактически проверенную версию постановки.")
@@ -542,7 +618,7 @@ def validate(path, strict, complete, args=None):
     scope_file = path.with_name("scope.jsonl")
     writing = args.init_scope or args.record_change
     if not plan.v3 and (scope_file.exists() or scope_file.is_symlink() or writing
-                        or args.require_scope or args.scope_head is not None):
+                        or args.require_scope or args.require_run or args.scope_head is not None):
         plan.issue(1, "scope_required", f"Для контроля истории нужна метка {MARKER_V3}. Проверьте версию плана.")
         return plan, 1
     plan.require_complete = complete and plan.v2
@@ -557,6 +633,15 @@ def validate(path, strict, complete, args=None):
     plan.structure()
     plan.relations()
     plan.cycles()
+    for spec in args.require_run:
+        cid, sep, expected = spec.partition("=")
+        plan.required_runs.add(cid)
+        if sep:
+            if not re.fullmatch("[a-f0-9]{64}", expected) or plan.run_hashes.setdefault(cid, expected) != expected:
+                plan.issue(1, "usage", f"Для {cid} укажите одну контрольную сумму запуска SHA-256.")
+                return plan, 2
+    for cid in sorted(plan.required_runs - plan.criteria.keys()):
+        plan.issue(1, "unknown", f"В плане нет критерия {cid} для --require-run.")
     if plan.v2:
         journal = path.with_name("what_done.md")
         try:
@@ -573,6 +658,8 @@ def validate(path, strict, complete, args=None):
             except (OSError, ImportError) as exc:
                 plan.issue(1, "read", f"Не удалось прочитать историю. {exc}", path=scope_file)
                 return plan, 2
+        if args.require_run and not history:
+            plan.issue(1, "run_required", "Для --require-run нужна действующая история v3.")
         read_evidence(plan, journal, records, history)
         if complete and plan.status != "done":
             line = plan.sections.get("Статус", (1,))[0]
@@ -644,7 +731,22 @@ def report(path, plan, code, as_json):
         if manual and not plan.require_final_links:
             print("Финальные проверки без ссылки на критерий сверьте вручную, строки "
                   + ", ".join(manual) + ".", file=stream)
-        print("Скрипт не проверяет код, факт запуска и актуальность результатов.", file=stream)
+        if plan.v3:
+            for link in plan.links:
+                evidence = link["evidence"]
+                if not evidence:
+                    continue
+                if evidence["source"] == "manual":
+                    label = "вручную, " + evidence["status"]
+                else:
+                    label = f'запуск {evidence["run"]["run_id"]}, {evidence["result"]}'
+                    if evidence["status"] == "stale":
+                        label += " — устарел, проверьте " + json.dumps(evidence["changed_inputs"], ensure_ascii=False)
+                print(f'{link["criterion"]} — {label}', file=stream)
+            print("Сверены записи и выбранные файлы. Команды не запускались. "
+                  "Уместность проверок и ручные результаты оцените отдельно.", file=stream)
+        else:
+            print("Скрипт не проверяет код, факт запуска и актуальность результатов.", file=stream)
     elif not code:
         print("План v1. Доказательства требуют ручной сверки.")
 
@@ -671,6 +773,8 @@ def arguments():
     parser.add_argument("--cancel", action="append", default=[], metavar="ID", help="снять R или C")
     parser.add_argument("--supersede", action="append", default=[], metavar="ID=NEW", help="заменить R или C")
     parser.add_argument("--defer", action="append", default=[], metavar="ID=TASK", help="перенести R или C")
+    parser.add_argument("--require-run", action="append", default=[], metavar="C1[=SHA256]",
+                        help="требовать запуск в v3, при указании хеша сверить последнюю запись. Можно повторять")
     parser.add_argument("--require-scope", action="store_true", help="требовать v3 с историей")
     parser.add_argument("--scope-head", metavar="SHA256", help="сверить внешнюю контрольную сумму последней версии")
     parser.add_argument("--strict", action="store_true", help="применять v1 и без метки")

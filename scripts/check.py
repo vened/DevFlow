@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from probe_plan import EXAMPLE, SCOPE, SKILLS, VALIDATOR
+from probe_plan import EXAMPLE, SCRIPTS, SKILLS
 
 try:
     import yaml
@@ -138,6 +138,9 @@ def main():
         for path in sorted(plugin.rglob("*")):
             require(not path.is_symlink(), path, "симлинки запрещены")
             require(not SECRET.search(path.name), path, "возможны секреты в поставке")
+            rel = path.relative_to(plugin)
+            if path.is_file() and ("scripts" in rel.parts or rel.suffix == ".py"):
+                require(rel in SCRIPTS, path, "лишний скрипт в поставке")
         version, category = check_manifest(plugin)
         if args.plugin is None:
             check_marketplace(category)
@@ -146,7 +149,7 @@ def main():
         require(found == SKILLS, skills, f"расхождение в списке навыков — {', '.join(sorted(found ^ SKILLS))}")
         for name in sorted(SKILLS):
             check_skill(skills / name, plugin)
-        for resource in (VALIDATOR, SCOPE, EXAMPLE):
+        for resource in (*SCRIPTS, EXAMPLE):
             require(read(plugin / resource).strip(), plugin / resource, "пустой файл")
     except (OSError, ValueError) as exc:
         sys.exit(f"Ошибка проверки DevFlow — {exc}")

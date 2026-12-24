@@ -8,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
+RUN_SCRIPTS = ("run-check.py", "runs.py", "workspace.py", "execute.py")
 
 
 def run(*args):
@@ -60,6 +61,38 @@ class PackageTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scope.py", result.stderr)
         self.assertIn("отличается", result.stderr)
+
+    def test_run_scripts_are_required(self):
+        for name in RUN_SCRIPTS:
+            with self.subTest(name=name):
+                path = self.plugin / "skills/planning/scripts" / name
+                removed = path.rename(self.plugin.parent / name)
+                try:
+                    result = self.check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
+                finally:
+                    removed.rename(path)
+
+    def test_probe_rejects_different_run_scripts(self):
+        for name in RUN_SCRIPTS:
+            with self.subTest(name=name):
+                path = self.plugin / "skills/planning/scripts" / name
+                original = path.read_bytes()
+                path.write_bytes(b"# changed\n")
+                try:
+                    result = run(ROOT / "scripts/probe_plan.py", self.plugin)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
+                    self.assertIn("отличается", result.stderr)
+                finally:
+                    path.write_bytes(original)
+
+    def test_no_extra_script(self):
+        (self.plugin / "skills/planning/scripts/extra.py").write_text("print(1)\n", encoding="utf-8")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("extra.py", result.stderr)
 
     def test_no_missing_skill(self):
         (self.plugin / "skills/dev").rename(self.plugin / "moved")
