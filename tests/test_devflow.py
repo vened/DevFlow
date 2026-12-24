@@ -1,0 +1,77 @@
+"""Проверки на временных копиях, без изменений рабочего профиля Codex."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PLUGIN = ROOT / "plugins/devflow"
+
+
+def run(*args):
+    return subprocess.run([sys.executable, "-B", *args], capture_output=True, text=True)
+
+
+class PackageTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.plugin = shutil.copytree(PLUGIN, Path(temp.name) / "devflow")
+
+    def check(self):
+        return run(ROOT / "scripts/check.py", "--plugin", self.plugin)
+
+    def test_portable(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_no_standalone_prompt(self):
+        path = self.plugin / "skills/task-review/agents/openai.yaml"
+        path.write_text(path.read_text().replace("$devflow:", "$"))
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("default_prompt", result.stderr)
+
+    def test_no_broken_reference(self):
+        (self.plugin / "skills/task-release/references/recovery.md").unlink()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("recovery.md", result.stderr)
+
+    def test_no_missing_skill(self):
+        (self.plugin / "skills/task-dev").rename(self.plugin / "moved")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("task-dev", result.stderr)
+
+    def test_no_credentials_file(self):
+        (self.plugin / ".env").touch()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".env", result.stderr)
+
+    def test_no_symlink(self):
+        (self.plugin / "assets/link").symlink_to("icon.svg")
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("assets/link", result.stderr)
+
+
+class RegistryTest(unittest.TestCase):
+    def test_status_mismatch(self):
+        validator = PLUGIN / "skills/architecture/scripts/validate-registry.py"
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            card = folder / "0001-access.md"
+            index = folder / "README.md"
+            card.write_text("# ADR-0001. Доступ\n\n- Статус — accepted\n")
+            index.write_text("| [0001. Доступ](0001-access.md) | accepted |\n")
+            result = run(validator, folder)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            index.write_text(index.read_text().replace("accepted", "proposed"))
+            result = run(validator, folder)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("proposed", result.stderr)
+            self.assertIn("accepted", result.stderr)

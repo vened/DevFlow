@@ -1,0 +1,31 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "devflow",
+  "version": "0.1.0",
+  "description": "Шесть скиллов для инженерной работы с ИИ-агентами. Исследование задачи, планирование, разработка, ревью, выпуск и управление архитектурными решениями.",
+  "author": {
+    "name": "DevFlow"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DevFlow",
+        "shortDescription": "Разработка от идеи до релиза",
+        "longDescription": "Исследуйте идею, зафиксируйте требования и распределите работу между агентами. Сверяйте результат с архитектурными решениями, проводите ревью и готовьте выпуск с проверкой и восстановлением.",
+        "developerName": "DevFlow",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Interactive"
+        ],
+        "logo": "./assets/icon.svg",
+        "composerIcon": "./assets/icon.svg",
+        "brandColor": "#137E76",
+        "defaultPrompt": [
+          "Исследуй идею и сформулируй проверяемые требования к задаче.",
+          "Проведи инвентаризацию архитектуры и собери реестр ADR.",
+          "Проверь готовность текущей версии к выпуску без публикации."
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <title>DevFlow</title>
+  <rect x="4" y="4" width="248" height="248" rx="57" fill="#121D35"/>
+  <path d="M66 70H127C162 70 189 96 189 128C189 160 162 186 127 186H66" stroke="#E8F1FF" stroke-width="24" stroke-linecap="round"/>
+  <path d="M66 70V186M66 159C66 118 98 123 126 123" stroke="#46DFC4" stroke-width="17" stroke-linecap="round"/>
+  <g fill="#46DFC4" stroke="#121D35" stroke-width="8">
+    <circle cx="66" cy="70" r="22"/>
+    <circle cx="66" cy="186" r="22"/>
+    <circle cx="126" cy="123" r="20"/>
+  </g>
+</svg>
