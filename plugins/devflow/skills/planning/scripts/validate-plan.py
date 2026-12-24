@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Read-only validator for the DevFlow plan-v1 and plan-v2 Markdown convention (Python 3.9+)."""
+"""Validate DevFlow plans v1–v3. Only explicit scope operations write a file."""
 
 import argparse
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+from runpy import run_path
 import sys
 from typing import Optional
 
 
 MARKER = "<!-- devflow:plan-v1 -->"
 MARKER_V2 = "<!-- devflow:plan-v2 -->"
+MARKER_V3 = "<!-- devflow:plan-v3 -->"
 FINAL_LINKS = "<!-- devflow:final-links -->"
 CID = r"C[1-9][0-9]*"
 FINAL_LINK = re.compile(rf"По ({CID})\s*—\s*(.*)")
@@ -39,18 +41,25 @@ def plain_label(text):
     return re.sub(r"^[\W_]+|[\W_]+$", "", text)
 
 
-def visible_lines(lines, *, keep_literals=False, keep_marker=False, on_unclosed=None):
+def visible_lines(lines, *, keep_literals=False, keep_marker=False, strict_indent=False, on_unclosed=None):
     """Keep original positions. Samples inside code fences and comments are inert."""
     fence = None
     comment = False
+    indented_code = False
     for number, line in enumerate(lines, 1):
         if fence:
             if fence.fullmatch(line):
                 fence = None
             continue
         if not comment:
+            # A paragraph or a list item can continue on an indented line.
+            # In v3 a code sample must start after a blank line.
             if line.expandtabs(4).startswith("    "):
-                continue
+                if not strict_indent or indented_code or number == 1 or not lines[number - 2].strip():
+                    indented_code = True
+                    continue
+            else:
+                indented_code = False
             if keep_marker and line.strip() == FINAL_LINKS:
                 yield number, FINAL_LINKS
                 continue
@@ -97,12 +106,18 @@ class Phase:
     checkbox_line: int = 0
     requirements: list = field(default_factory=list)
     dependencies: list = field(default_factory=list)
+    conditions: dict = field(default_factory=dict)
 
 
 class Plan:
     def __init__(self, path=None):
         self.path = path
         self.v2 = False
+        self.v3 = False
+        self.scope = None
+        self.requirement_text = {}
+        self.criterion_text = {}
+        self.final_text = {}
         self.require_complete = False
         self.criteria = {}
         self.issues = []
@@ -137,12 +152,16 @@ class Plan:
     def read(self, lines):
         section = None
         active = None
-        for line, text in visible_lines(lines, keep_literals=self.v2, keep_marker=self.v2,
+        for line, text in visible_lines(lines, keep_literals=self.v2, keep_marker=self.v2, strict_indent=self.v3,
                                         on_unclosed=self.issue if self.v2 else None):
             if text == FINAL_LINKS:
                 self.require_final_links = True
                 continue
             acceptance = section in ("Критерии приёмки", "Требования и приёмка")
+            if self.v3 and (acceptance or section in ("Фазы", "Требования", "Финальные проверки")):
+                heading = text.startswith("## ") or (section == "Фазы" and text.startswith("### "))
+                if not heading and (not text.startswith("- ") or lines[line - 1][0].isspace()):
+                    self.issue(line, "scope_format", "В v3 запишите каждый пункт и поле фазы на одной строке без отступа.")
             if self.v2 and not acceptance and re.match(r"- \[[ xX]\]\s+C\d+\s*·", text):
                 self.issue(line, "criterion", "Перенесите критерий C · R · F в раздел приёмки.")
             checklists = self.v2 and (acceptance or section in ("Фазы", "Финальные проверки"))
@@ -219,6 +238,10 @@ class Plan:
             return
         if name == "Основание":
             phase.requirements = self.ids(line, value, RID, "R1, R2")
+        if name == "Критерий готовности":
+            phase.conditions["ready"] = value
+        if name == "Обязательная проверка":
+            phase.conditions["check"] = value
         if name == "Зависимости" and value.lower().rstrip(".") != "нет":
             phase.dependencies = self.ids(line, value, FID, "F1, F2 или «нет»")
 
@@ -245,6 +268,7 @@ class Plan:
             self.issue(line, "duplicate", f"{rid} уже объявлено на строке {self.requirements[rid]}.")
         else:
             self.requirements[rid] = line
+            self.requirement_text[rid] = body
         self.content(line, body, rid)
 
     def check_done(self, line, checked, label):
@@ -278,6 +302,7 @@ class Plan:
                     self.issue(line, "duplicate", f"Критерий {cid} уже объявлен на строке {prior}.")
                 else:
                     self.criteria[cid] = link
+                    self.criterion_text[cid] = body
             self.links.append(link)
             label = f"{rid} · {fid}"
             self.check_done(line, link["checked"], f"{link['criterion']} · {label}" if self.v2 else label)
@@ -328,6 +353,7 @@ class Plan:
                     match = FINAL_LINK.fullmatch(body)
                     if match:
                         cid, body = match.groups()
+                        self.final_text[cid] = body
                         if cid in seen:
                             self.issue(line, "final_link", f"Повторная финальная проверка по {cid}.")
                         elif cid not in self.criteria:
@@ -417,13 +443,15 @@ class Plan:
 
 RECORD = re.compile(
     rf"- Доказательство ({CID})\s*·\s*({RID})\s*·\s*({FID})\s*·\s*"
+    r"(?:v([1-9][0-9]{0,8})\s*·\s*)?"
     r"(pass|fail|blocked|revoked)\s+—\s+(.+)"
 )
 # Catch damaged attempts before skipping free-form journal prose. A missing
 # newline or extra punctuation must not silently preserve an earlier pass.
 ATTEMPT = re.compile(r"(?:^|[-*+]|\d+[.)])\s*Доказательство\s*[:—-]?\s*"
                      r"(?:[CС]\s*(\d+)|(?=[^·]*·))", re.I)
-TRIPLE = re.compile(r"\b[CС](\d+)\s*·\s*R\d+\s*·\s*F\d+\s*·\s*(?:pass|fail|blocked|revoked)\b", re.I)
+TRIPLE = re.compile(r"\b[CС](\d+)\s*·\s*R\d+\s*·\s*F\d+\s*·\s*"
+                    r"(?:v\d+\s*·\s*)?(?:pass|fail|blocked|revoked)\b", re.I)
 GENERIC = re.compile(r"(?:todo|tbd|ok|ок|pass|готово|успех|проверено|всё работает|все работает)[.!]?", re.I)
 
 
@@ -433,27 +461,42 @@ def substantive(value):
     return bool(clean and not GENERIC.fullmatch(clean) and not PROMPT.search(mask_literals(value)))
 
 
-def read_evidence(plan, journal, lines):
+def read_evidence(plan, journal, lines, history=None):
     # A later attempt supersedes an earlier one, even when it fails.
     def journal_issue(line, code, message):
         plan.issue(line, code, message, path=journal)
 
-    for number, text in visible_lines(lines, keep_literals=True, on_unclosed=journal_issue):
+    for number, text in visible_lines(lines, keep_literals=True, strict_indent=plan.v3, on_unclosed=journal_issue):
         row = RECORD.fullmatch(text)
-        outside = mask_literals(row[5] if row else text)
+        outside = mask_literals(row[6] if row else text)
         damaged = {"C" + digits for pattern in (ATTEMPT, TRIPLE) for digits in pattern.findall(outside)}
+        if row and ((row[4] and not plan.v3) or (plan.v3 and lines[number - 1][0].isspace())):
+            damaged.add(row[1])
         if damaged:
             if row:
                 damaged.add(row[1])
             for cid in damaged & plan.criteria.keys():
                 plan.criteria[cid]["evidence"] = None
-            journal_issue(number, "evidence_format", "Каждую попытку запишите отдельной строкой "
-                          "«- Доказательство C1 · R1 · F1 · pass — проверка → результат».")
+            version = "v1 · " if plan.v3 else ""
+            journal_issue(number, "evidence_format", "Каждую попытку запишите отдельной строкой без отступа "
+                          f"«- Доказательство C1 · R1 · F1 · {version}pass — проверка → результат».")
             continue
         if not row:
             continue
-        cid, rid, fid, status, body = row.groups()
+        cid, rid, fid, version, status, body = row.groups()
+        revision = int(version or 1)
         link = plan.criteria.get(cid)
+        separator = outside.find(" → ")
+        check, result = body[:separator], body[separator + 3:]
+        if separator < 0 or not substantive(check) or not substantive(result):
+            if link:
+                link["evidence"] = None
+            plan.issue(number, "evidence_content",
+                       f"{cid} — укажите конкретную проверку и наблюдаемый результат через « → ».",
+                       path=journal)
+            continue
+        if history and history.historical(plan, journal, number, cid, rid, fid, revision, status):
+            continue
         if link is None:
             plan.issue(number, "unknown", f"В плане нет критерия {cid}.", path=journal)
             continue
@@ -463,19 +506,18 @@ def read_evidence(plan, journal, lines):
                        f"Для {cid} в плане указана пара {link['requirement']} · {link['phase']}, "
                        f"получена {rid} · {fid}.", path=journal)
             continue
-        separator = outside.find(" → ")
-        check, result = body[:separator], body[separator + 3:]
-        if separator < 0 or not substantive(check) or not substantive(result):
-            plan.issue(number, "evidence_content",
-                       f"{cid} — укажите конкретную проверку и наблюдаемый результат через « → ».",
-                       path=journal)
-            continue
         link["evidence"] = {"line": number, "status": status, "check": check.strip(), "result": result.strip()}
+        if plan.v3:
+            link["evidence"]["revision"] = revision
 
     for link in plan.links:
         if not link["checked"]:
             continue
         evidence = link["evidence"]
+        if history and link["criterion"] in history.stale:
+            plan.issue(link["line"], "stale_evidence", f"{link['criterion']} — после изменения условий "
+                       "повторите проверку и укажите фактически проверенную версию постановки.")
+            continue
         if not evidence or evidence["status"] != "pass":
             reason = (f"Последняя запись в {journal.name} на строке {evidence['line']} "
                       f"имеет исход {evidence['status']}." if evidence else f"Нет записи в {journal.name}.")
@@ -483,7 +525,10 @@ def read_evidence(plan, journal, lines):
             plan.issue(link["line"], "missing_evidence", f"{ids} отмечен без подтверждения. {reason}")
 
 
-def validate(path, strict, complete):
+def validate(path, strict, complete, args=None):
+    if args is None:
+        args = arguments().parse_args(["--", str(path)])
+        args.complete = complete
     plan = Plan(path)
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -491,11 +536,19 @@ def validate(path, strict, complete):
         plan.issue(1, "read", f"Не удалось прочитать план в UTF-8. {exc}")
         return plan, 2
     first = next((text.strip() for text in lines if text.strip()), "")
-    plan.v2 = first == MARKER_V2
+    plan.v3 = first == MARKER_V3
+    plan.v2 = first == MARKER_V2 or plan.v3  # v3 uses the v2 evidence grammar
+    plan.require_final_links = plan.v3
+    scope_file = path.with_name("scope.jsonl")
+    writing = args.init_scope or args.record_change
+    if not plan.v3 and (scope_file.exists() or scope_file.is_symlink() or writing
+                        or args.require_scope or args.scope_head is not None):
+        plan.issue(1, "scope_required", f"Для контроля истории нужна метка {MARKER_V3}. Проверьте версию плана.")
+        return plan, 1
     plan.require_complete = complete and plan.v2
     if first != MARKER and not plan.v2:
         if first.startswith("<!-- devflow:plan"):
-            plan.issue(1, "format", f"Версия разметки не поддерживается. Ожидается {MARKER_V2} или {MARKER}")
+            plan.issue(1, "format", "Поддерживаются версии плана v1, v2 и v3.")
             return plan, 1
         if not strict:
             plan.issue(1, "legacy", "Нет метки плана. Нужна ручная сверка или проверка структуры v1 с --strict.")
@@ -511,10 +564,28 @@ def validate(path, strict, complete):
         except (OSError, UnicodeError) as exc:
             plan.issue(1, "read", f"Не удалось прочитать журнал в UTF-8. {exc}", path=journal)
             return plan, 2
-        read_evidence(plan, journal, records)
+        history = None
+        if plan.v3:
+            try:
+                # Only load our sibling, even under -I -S or when another "scope" is importable.
+                module = run_path(str(Path(__file__).resolve().with_name("scope.py")))
+                history = module["prepare"](plan, records, args)
+            except (OSError, ImportError) as exc:
+                plan.issue(1, "read", f"Не удалось прочитать историю. {exc}", path=scope_file)
+                return plan, 2
+        read_evidence(plan, journal, records, history)
         if complete and plan.status != "done":
             line = plan.sections.get("Статус", (1,))[0]
             plan.issue(line, "incomplete", "Для завершения нужны статус done, все отметки и подтверждения.")
+        if history:
+            if writing and not plan.issues:
+                try:
+                    history.save(path, lines)
+                except (OSError, UnicodeError) as exc:
+                    plan.issue(1, "write", f"Не удалось сохранить историю. {exc}", path=scope_file)
+                    return plan, 2
+            if not writing or not plan.issues:
+                plan.scope = history.report()
     elif complete and not plan.issues:
         plan.issue(1, "legacy", "План v1. Доказательства нужно сверить вручную.")
         return plan, 3
@@ -531,7 +602,9 @@ def report(path, plan, code, as_json):
             "status": plan.status, "requirements": list(plan.requirements), "phases": list(plan.phases),
             "links": plan.links, "issues": plan.issues, "complete": complete, "coverage": coverage,
             "final_checks": plan.final_checks if plan.v2 else None,
-            "verification_scope": "structure_and_journal" if plan.v2 else "structure" if plan.status else None,
+            "scope": plan.scope,
+            "verification_scope": ("structure_journal_and_scope" if plan.scope else "structure_and_journal"
+                                   if plan.v2 else "structure" if plan.status else None),
         }, ensure_ascii=False))
         return
     if code:
@@ -543,6 +616,26 @@ def report(path, plan, code, as_json):
               f"критериев {len(plan.links)}.")
     if coverage is not None:
         stream = sys.stderr if code else sys.stdout
+        if plan.scope:
+            scope = plan.scope
+            print(f"Версия объёма задачи {scope['revision']}, SHA-256 {scope['head']}", file=stream)
+            last = scope["history"][-1]
+            print(f"{last['date'][:10]} — {last['source'].rstrip('.')}. {last['reason']}", file=stream)
+            for kind, title in (("R", "Требования"), ("C", "Критерии")):
+                counts = [sum(key.startswith(kind) for key in scope[field])
+                          for field in ("initial", "active", "added", "changed", "retired")]
+                print(f"{title} — исходно {counts[0]}, активно {counts[1]}, добавлено {counts[2]}, "
+                      f"изменено {counts[3]}, выведено {counts[4]}.", file=stream)
+            for field, label in (("added", "Добавлены"), ("changed", "Изменены")):
+                if scope[field]:
+                    print(label + " за всё время — " + ", ".join(scope[field]) + ".", file=stream)
+            for key, decision in scope["retired"].items():
+                target = decision["target"]
+                print(f"{key} — {decision['status']}" + (f" → {target}" if target else ""), file=stream)
+            if scope["stale"]:
+                print("Перепроверьте " + ", ".join(scope["stale"]) + ".", file=stream)
+        elif not code:
+            print("История изменений объёма задачи не проверена.", file=stream)
         print(f"По журналу — {coverage['confirmed']} из {coverage['total']} с отметкой и pass, "
               f"отмечено {coverage['checked']}. "
               + ("Формальные условия завершения выполнены." if complete else "Завершение не подтверждено."),
@@ -566,14 +659,41 @@ class Parser(argparse.ArgumentParser):
         super().error(message)
 
 
-def main():
+def arguments():
     parser = Parser(allow_abbrev=False, description="Проверить структуру плана и доказательства из соседнего what_done.md.")
     parser.add_argument("path", type=Path, help="путь к plan.md")
-    parser.add_argument("--complete", action="store_true", help="потребовать done и доказательства по всем критериям v2")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--complete", action="store_true", help="потребовать done и доказательства по всем C")
+    mode.add_argument("--init-scope", action="store_true", help="создать исходный снимок v3 в scope.jsonl")
+    mode.add_argument("--record-change", action="store_true", help="добавить согласованное изменение в scope.jsonl")
+    parser.add_argument("--source", help="источник постановки или согласованного решения")
+    parser.add_argument("--reason", help="причина изменения")
+    parser.add_argument("--cancel", action="append", default=[], metavar="ID", help="снять R или C")
+    parser.add_argument("--supersede", action="append", default=[], metavar="ID=NEW", help="заменить R или C")
+    parser.add_argument("--defer", action="append", default=[], metavar="ID=TASK", help="перенести R или C")
+    parser.add_argument("--require-scope", action="store_true", help="требовать v3 с историей")
+    parser.add_argument("--scope-head", metavar="SHA256", help="сверить внешнюю контрольную сумму последней версии")
     parser.add_argument("--strict", action="store_true", help="применять v1 и без метки")
     parser.add_argument("--json", action="store_true", help="вывести один JSON-объект")
+    return parser
+
+
+def main():
+    parser = arguments()
     args = parser.parse_args()
-    plan, code = validate(args.path, args.strict, args.complete)
+    if args.init_scope or args.record_change:
+        if not substantive(args.source or ""):
+            parser.error("Укажите основание в --source.")
+    elif args.source is not None:
+        parser.error("--source нужен только для записи истории.")
+    if args.record_change:
+        if not substantive(args.reason or ""):
+            parser.error("Укажите причину в --reason.")
+    elif args.reason is not None or args.cancel or args.supersede or args.defer:
+        parser.error("Причина и решения о снятии допустимы только с --record-change.")
+    if args.scope_head is not None and not re.fullmatch(r"[a-f0-9]{64}", args.scope_head):
+        parser.error("--scope-head требует 64 шестнадцатеричные цифры в нижнем регистре.")
+    plan, code = validate(args.path, args.strict, args.complete, args)
     report(args.path, plan, code, args.json)
     return code
 

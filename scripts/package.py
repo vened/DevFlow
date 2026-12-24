@@ -7,7 +7,7 @@ import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from probe_plan import VALIDATOR, probe_plan
+from probe_plan import SCOPE, VALIDATOR, probe_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
@@ -30,7 +30,7 @@ def entries():
                 or len(parts) == 4 and parts[2] in ("references", "assets")
                 and path.suffix == ".md"
                 or rel.as_posix() == "skills/architecture/scripts/validate-registry.py"
-                or rel == VALIDATOR
+                or rel in (VALIDATOR, SCOPE)
             )
         )
         if not allowed or any(part.startswith(".") for part in parts):

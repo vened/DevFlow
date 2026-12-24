@@ -46,6 +46,21 @@ class PackageTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("validate-plan.py", result.stderr)
 
+    def test_scope_module_is_required(self):
+        module = self.plugin / "skills/planning/scripts/scope.py"
+        module.unlink(missing_ok=True)
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scope.py", result.stderr)
+
+    def test_probe_rejects_different_scope_module(self):
+        module = self.plugin / "skills/planning/scripts/scope.py"
+        module.write_text("# Посторонняя версия модуля\n", encoding="utf-8")
+        result = run(ROOT / "scripts/probe_plan.py", self.plugin)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scope.py", result.stderr)
+        self.assertIn("отличается", result.stderr)
+
     def test_no_missing_skill(self):
         (self.plugin / "skills/dev").rename(self.plugin / "moved")
         result = self.check()
