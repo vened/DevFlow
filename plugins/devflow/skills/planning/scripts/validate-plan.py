@@ -12,7 +12,11 @@ from typing import Optional
 
 MARKER = "<!-- devflow:plan-v1 -->"
 MARKER_V2 = "<!-- devflow:plan-v2 -->"
+FINAL_LINKS = "<!-- devflow:final-links -->"
 CID = r"C[1-9][0-9]*"
+FINAL_LINK = re.compile(rf"По ({CID})\s*—\s*(.*)")
+# A list marker followed by a declaration, including one glued to another line.
+DECLARATION = re.compile(r"(?:[-*+]\s+|(?<!\w)\d+[.)]\s*)R\d+\b\s*[—–:-]")
 STATUSES = ("draft", "ready", "in_progress", "blocked", "done")
 RID = r"R[1-9][0-9]*"
 FID = r"F[1-9][0-9]*"
@@ -35,7 +39,7 @@ def plain_label(text):
     return re.sub(r"^[\W_]+|[\W_]+$", "", text)
 
 
-def visible_lines(lines, *, keep_literals=False):
+def visible_lines(lines, *, keep_literals=False, keep_marker=False, on_unclosed=None):
     """Keep original positions. Samples inside code fences and comments are inert."""
     fence = None
     comment = False
@@ -47,9 +51,14 @@ def visible_lines(lines, *, keep_literals=False):
         if not comment:
             if line.expandtabs(4).startswith("    "):
                 continue
-            opening = re.match(r"^ {0,3}(~{3,}|`{3,})", line)
+            if keep_marker and line.strip() == FINAL_LINKS:
+                yield number, FINAL_LINKS
+                continue
+            # A backtick fence cannot contain another backtick in its info string.
+            opening = re.match(r"^ {0,3}(~{3,}|`{3,}(?=[^`]*$))", line)
             if opening:
                 run = opening[1]
+                start = number
                 fence = re.compile(r" {0,3}%s{%d,}\s*" % (run[0], len(run)))
                 continue
         parts = []
@@ -69,12 +78,15 @@ def visible_lines(lines, *, keep_literals=False):
             parts.append(line[pos:token.start()])
             pos = token.end()
             if token[0] == "<!--":
+                start = number
                 comment = True
             else:
                 parts.append(token[0] if keep_literals else "код")
         text = "".join(parts).strip()
         if text:
             yield number, text
+    if on_unclosed and (fence or comment):
+        on_unclosed(start, "markdown", "Закройте блок кода или комментарий, он скрывает конец документа.")
 
 
 @dataclass
@@ -98,6 +110,8 @@ class Plan:
         self.requirements = {}
         self.phases = {}
         self.links = []
+        self.final_checks = []
+        self.require_final_links = False
         self.sections = {}
         self.title = None
 
@@ -123,7 +137,11 @@ class Plan:
     def read(self, lines):
         section = None
         active = None
-        for line, text in visible_lines(lines, keep_literals=self.v2):
+        for line, text in visible_lines(lines, keep_literals=self.v2, keep_marker=self.v2,
+                                        on_unclosed=self.issue if self.v2 else None):
+            if text == FINAL_LINKS:
+                self.require_final_links = True
+                continue
             acceptance = section in ("Критерии приёмки", "Требования и приёмка")
             if self.v2 and not acceptance and re.match(r"- \[[ xX]\]\s+C\d+\s*·", text):
                 self.issue(line, "criterion", "Перенесите критерий C · R · F в раздел приёмки.")
@@ -131,6 +149,13 @@ class Plan:
             if checklists and re.match(r"^(?:\d+[.)]\s*|[-*+]\s+)?\[[ xX]\]", text) and not CHECK.fullmatch(text):
                 self.issue(line, "checkbox", "Используйте ненумерованный пункт «- [ ] текст».")
             outside = mask_literals(text)
+            if self.v2:
+                # Only one declaration is allowed, at the beginning of a requirements row.
+                for decl in DECLARATION.finditer(outside):
+                    if section != "Требования" or decl.start() != 0:
+                        self.issue(line, "requirement", "Каждое требование запишите отдельной строкой "
+                                   "«- R1 — текст» в разделе требований.")
+                        break
             if checklists and re.search(r"(?:[-*+]|\d+[.)])\s+\[[ xX]\]", outside[1:]):
                 self.issue(line, "checkbox", "Каждый пункт с флажком должен начинаться с новой строки.")
             if PROMPT.search(outside):
@@ -279,25 +304,48 @@ class Plan:
                 match = re.fullmatch(rf"- ({RID})\s*—\s*(.*)", text)
                 if match:
                     self.requirement(line, *match.groups())
-                elif text.startswith(("-", "*", "+")) or re.match(r"R[0-9]", text):
+                elif (text.startswith(("-", "*", "+")) or re.match(r"R[0-9]", text)
+                      or (self.v2 and re.match(r"\d+[.)]\s*R\d", text))):
                     self.issue(line, "requirement", "Используйте «- R1 — текст требования».")
         self.acceptance(combined)
         if not self.requirements:
             self.issue(1, "requirement", "Не найдено ни одного требования R.")
         if not self.phases:
             self.issue(self.sections.get("Фазы", (1,))[0], "phase", "В разделе «## Фазы» нужна хотя бы одна фаза.")
+        self.read_final_checks()
+
+    def read_final_checks(self):
         final = self.section("Финальные проверки")
-        count = 0
+        seen = set()
         for line, text in final:
             check = CHECK.fullmatch(text)
             if check:
-                self.content(line, check[2], "Финальная проверка")
-                self.check_done(line, check[1] != " ", "Финальная проверка")
-                count += 1
+                checked = check[1] != " "
+                body = check[2]
+                cid = None
+                if self.v2 and re.match(r"По\s+[CС]\s*\d", body, re.I):
+                    self.require_final_links = True
+                    match = FINAL_LINK.fullmatch(body)
+                    if match:
+                        cid, body = match.groups()
+                        if cid in seen:
+                            self.issue(line, "final_link", f"Повторная финальная проверка по {cid}.")
+                        elif cid not in self.criteria:
+                            self.issue(line, "final_link", f"Нет критерия {cid} для финальной проверки.")
+                        elif checked and not self.criteria[cid]["checked"]:
+                            self.issue(line, "final_link", f"Финальная проверка отмечена, но {cid} открыт.")
+                        seen.add(cid)
+                self.content(line, body, "Финальная проверка")
+                self.check_done(line, checked, "Финальная проверка")
+                self.final_checks.append({"line": line, "criterion": cid, "checked": checked})
             elif text.startswith(("-", "*", "+")) and not text.startswith("- Дополнительная —"):
                 self.issue(line, "checkbox", "Для обязательной финальной проверки нужен флажок.")
-        if not count:
+        if not self.final_checks:
             self.issue(self.sections.get("Финальные проверки", (1,))[0], "final", "Добавьте финальную проверку с флажком.")
+        if self.require_final_links:
+            for item in self.final_checks:
+                if item["criterion"] is None:
+                    self.issue(item["line"], "final_link", "Укажите критерий в виде «- [ ] По C1 — проверка».")
 
     def relations(self):
         declared = {}
@@ -371,8 +419,11 @@ RECORD = re.compile(
     rf"- Доказательство ({CID})\s*·\s*({RID})\s*·\s*({FID})\s*·\s*"
     r"(pass|fail|blocked|revoked)\s+—\s+(.+)"
 )
-RECORD_START = re.compile(r"^(?:(?:[-*+]|\d+[.)])\s*)?Доказательство\s+(?:[CС]\s*\d|[^·]*·)", re.I)
-JOINED = re.compile(r"-\s*Доказательство\s+[CС]\d+\s*·", re.I)
+# Catch damaged attempts before skipping free-form journal prose. A missing
+# newline or extra punctuation must not silently preserve an earlier pass.
+ATTEMPT = re.compile(r"(?:^|[-*+]|\d+[.)])\s*Доказательство\s*[:—-]?\s*"
+                     r"(?:[CС]\s*(\d+)|(?=[^·]*·))", re.I)
+TRIPLE = re.compile(r"\b[CС](\d+)\s*·\s*R\d+\s*·\s*F\d+\s*·\s*(?:pass|fail|blocked|revoked)\b", re.I)
 GENERIC = re.compile(r"(?:todo|tbd|ok|ок|pass|готово|успех|проверено|всё работает|все работает)[.!]?", re.I)
 
 
@@ -384,14 +435,22 @@ def substantive(value):
 
 def read_evidence(plan, journal, lines):
     # A later attempt supersedes an earlier one, even when it fails.
-    for number, text in visible_lines(lines, keep_literals=True):
-        if not RECORD_START.match(text):
-            continue
+    def journal_issue(line, code, message):
+        plan.issue(line, code, message, path=journal)
+
+    for number, text in visible_lines(lines, keep_literals=True, on_unclosed=journal_issue):
         row = RECORD.fullmatch(text)
+        outside = mask_literals(row[5] if row else text)
+        damaged = {"C" + digits for pattern in (ATTEMPT, TRIPLE) for digits in pattern.findall(outside)}
+        if damaged:
+            if row:
+                damaged.add(row[1])
+            for cid in damaged & plan.criteria.keys():
+                plan.criteria[cid]["evidence"] = None
+            journal_issue(number, "evidence_format", "Каждую попытку запишите отдельной строкой "
+                          "«- Доказательство C1 · R1 · F1 · pass — проверка → результат».")
+            continue
         if not row:
-            plan.issue(number, "evidence_format",
-                       "Нужна запись «- Доказательство C1 · R1 · F1 · pass — проверка → результат».",
-                       path=journal)
             continue
         cid, rid, fid, status, body = row.groups()
         link = plan.criteria.get(cid)
@@ -403,11 +462,6 @@ def read_evidence(plan, journal, lines):
             plan.issue(number, "evidence_mismatch",
                        f"Для {cid} в плане указана пара {link['requirement']} · {link['phase']}, "
                        f"получена {rid} · {fid}.", path=journal)
-            continue
-        outside = mask_literals(body)
-        if JOINED.search(outside):
-            plan.issue(number, "evidence_format", f"{cid} — каждая попытка должна быть на новой строке.",
-                       path=journal)
             continue
         separator = outside.find(" → ")
         check, result = body[:separator], body[separator + 3:]
@@ -476,6 +530,8 @@ def report(path, plan, code, as_json):
             "path": str(path) if path is not None else None, "result": ("valid", "invalid", "error", "legacy")[code],
             "status": plan.status, "requirements": list(plan.requirements), "phases": list(plan.phases),
             "links": plan.links, "issues": plan.issues, "complete": complete, "coverage": coverage,
+            "final_checks": plan.final_checks if plan.v2 else None,
+            "verification_scope": "structure_and_journal" if plan.v2 else "structure" if plan.status else None,
         }, ensure_ascii=False))
         return
     if code:
@@ -486,10 +542,16 @@ def report(path, plan, code, as_json):
               f"Требований {len(plan.requirements)}, фаз {len(plan.phases)}, "
               f"критериев {len(plan.links)}.")
     if coverage is not None:
-        print(f"Подтверждено {coverage['confirmed']} из {coverage['total']}, "
+        stream = sys.stderr if code else sys.stdout
+        print(f"По журналу — {coverage['confirmed']} из {coverage['total']} с отметкой и pass, "
               f"отмечено {coverage['checked']}. "
-              + ("Выполнение подтверждено по журналу." if complete else "Завершение не подтверждено."),
-              file=sys.stderr if code else sys.stdout)
+              + ("Формальные условия завершения выполнены." if complete else "Завершение не подтверждено."),
+              file=stream)
+        manual = [str(item["line"]) for item in plan.final_checks if not item["criterion"]]
+        if manual and not plan.require_final_links:
+            print("Финальные проверки без ссылки на критерий сверьте вручную, строки "
+                  + ", ".join(manual) + ".", file=stream)
+        print("Скрипт не проверяет код, факт запуска и актуальность результатов.", file=stream)
     elif not code:
         print("План v1. Доказательства требуют ручной сверки.")
 

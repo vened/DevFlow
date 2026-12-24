@@ -28,8 +28,11 @@ def verify(script, path, *, final=False, errors=(), confirmed=0):
     coverage = {"total": 3, "checked": 3 if final else 0, "confirmed": confirmed}
     if (data["result"] != ("invalid" if errors else "valid") or issues != set(errors)
             or data["complete"] is not (final and not errors)
+            or data["verification_scope"] != "structure_and_journal"
             or data["coverage"] != coverage):
         raise SystemExit(f"{script} — неверная диагностика для {flags}, {errors}. {proc.stdout}")
+    if not errors and [item["criterion"] for item in data["final_checks"]] != ["C3"]:
+        raise SystemExit(f"{script} — пример должен ссылаться на C3 в финале")
 
 
 def probe_plan(plugin):
@@ -64,7 +67,16 @@ def probe_plan(plugin):
         verify(script, path, final=True, confirmed=3)
         journal.write_text(partial, encoding="utf-8")
         verify(script, path, final=True, errors=("missing_evidence",), confirmed=2)
-    print("Примеры ready и done приняты, подмена фазы и пропуск доказательства обнаружены")
+        journal.write_text(evidence + "\n- Доказательство: C3 · R2 · F2 · fail — Очистка → Список пуст.\n",
+                           encoding="utf-8")
+        verify(script, path, final=True, errors=("evidence_format", "missing_evidence"), confirmed=2)
+        journal.write_text(evidence, encoding="utf-8")
+        path.write_text(done + "\n- [x] Проверка без ссылки.\n", encoding="utf-8")
+        verify(script, path, final=True, errors=("final_link",), confirmed=3)
+        path.write_text(done.replace("## Требования", "## Требования\n1. R3 — Сохранить порядок."),
+                        encoding="utf-8")
+        verify(script, path, final=True, errors=("requirement",), confirmed=3)
+    print("Примеры ready и done приняты. Ошибки фазы, доказательств, финала и требований обнаружены.")
 
 
 if __name__ == "__main__":

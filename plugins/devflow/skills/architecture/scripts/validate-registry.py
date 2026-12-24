@@ -9,9 +9,10 @@ import sys
 
 CARD = re.compile(r"[0-9]{4}-[^/\s()#?]+\.md")
 STATES = {"proposed", "accepted", "rejected", "superseded"}
-STATUS = re.compile(r"^- Статус — (\S+)[ \t]*$|^\*\*([^*]+)\*\*\s*·", re.M)
+STATUS = re.compile(r"^- Статус —\s+(.+)$|^\*\*([^*]+)\*\*\s*·")
 ROW = re.compile(r"^\s*\|\s*\[([0-9]{4})\.\s+[^\]]+\]\(([^)]+)\)\s*\|\s*([^|]*)")
 LINK = re.compile(rf"\]\((?:\./)?({CARD.pattern})(?:[?#][^)]*)?\)")
+TOKEN = re.compile(r"<!--|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 
 
 def read(path):
@@ -20,9 +21,61 @@ def read(path):
     return path.read_text(encoding="utf-8-sig")
 
 
+def visible_rows(source, body, errors):
+    """Keep source lines for diagnostics. Examples cannot supply live ADR data."""
+    rows = []
+    fence = None
+    comment = None
+    for number, line in enumerate(body.splitlines(), 1):
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+            continue
+        if not comment:
+            if line.expandtabs(4).startswith("    "):
+                continue
+            # A backtick fence cannot contain another backtick in its info string.
+            opening = re.match(r"^ {0,3}(~{3,}|`{3,}(?=[^`]*$))", line)
+            if opening:
+                run = opening[1]
+                fence = re.compile(r" {0,3}%s{%d,}\s*" % (run[0], len(run)))
+                fence_start = number
+                continue
+        parts = []
+        pos = 0
+        while pos < len(line):
+            if comment:
+                end = line.find("-->", pos)
+                if end < 0:
+                    break
+                comment = None
+                pos = end + 3
+                continue
+            token = TOKEN.search(line, pos)
+            if not token:
+                parts.append(line[pos:])
+                break
+            parts.append(line[pos:token.start()])
+            pos = token.end()
+            if token[0] == "<!--":
+                comment = number
+            else:
+                # The registry template wraps the status value in backticks.
+                literal = token[0].strip("`")
+                parts.append(literal if literal in STATES else "…")
+        text = "".join(parts).strip()
+        if text:
+            rows.append((number, text))
+    if comment:
+        errors.append(f"{source}:{comment} — не закрыт комментарий")
+    if fence:
+        errors.append(f"{source}:{fence_start} — не закрыт блок кода")
+    return rows
+
+
 def validate(folder):
-    index = read(folder / "README.md")
     errors = []
+    index = visible_rows("README.md", read(folder / "README.md"), errors)
     cards = {}
     numbers = {}
     states = {}
@@ -35,23 +88,30 @@ def validate(folder):
             errors.append(f"{name} — номер {number} уже занят файлом {numbers[number]}")
         numbers[number] = name
         body = read(path)
-        cards[name] = body
+        cards[name] = visible_rows(name, body, errors)
         if not re.match(rf"# ADR-{number}\. \S", body):
             errors.append(f"{name} — ожидается заголовок «# ADR-{number}. Заголовок»")
-        status = STATUS.search(body)
-        if not status:
-            errors.append(f"{name} — не найден статус решения")
-        else:
-            value = status.group(1) or status.group(2)
+        first = None
+        for line_no, line in cards[name]:
+            status = STATUS.match(line)
+            if not status:
+                continue
+            if first:
+                errors.append(f"{name}:{line_no} — повторный статус решения, первый на строке {first}")
+                continue
+            first = line_no
+            value = status[1] or status[2]
             if value not in STATES:
-                errors.append(f"{name} — неизвестный статус «{value}»")
+                errors.append(f"{name}:{line_no} — неизвестный статус «{value}»")
             states[name] = value
+        if name not in states:
+            errors.append(f"{name} — не найден статус решения")
     if not cards:
         errors.append(f"{folder} — нет карточек NNNN-slug.md")
 
     indexed = set()
     seen = set()
-    for line_no, line in enumerate(index.splitlines(), 1):
+    for line_no, line in index:
         row = ROW.match(line)
         if not row:
             continue
@@ -64,7 +124,7 @@ def validate(folder):
         if not CARD.fullmatch(name) or name[:4] != number:
             errors.append(f"{where} — для {number} ожидается ссылка на {number}-slug.md")
         indexed.add(name)
-        value = status.strip().strip("`")
+        value = status.strip()
         if value not in STATES:
             errors.append(f"{where} — неизвестный статус «{value}»")
         elif name in states and states[name] != value:
@@ -72,8 +132,8 @@ def validate(folder):
 
     for name in sorted(cards.keys() - indexed):
         errors.append(f"{name} — нет строки в таблице README.md")
-    for source, body in {"README.md": index, **cards}.items():
-        for line_no, line in enumerate(body.splitlines(), 1):
+    for source, rows in {"README.md": index, **cards}.items():
+        for line_no, line in rows:
             for name in LINK.findall(line):
                 if name not in cards:
                     errors.append(f"{source}:{line_no} — ссылка на отсутствующую запись {name}")

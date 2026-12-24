@@ -18,7 +18,7 @@ C3 = "- Доказательство C3 · R2 · F2 · pass — Поиск сл�
 LOG = "# Журнал\n\n" + C1 + C2 + C3
 
 
-class EvidenceTest(unittest.TestCase):
+class EvidenceCli(unittest.TestCase):
     def invoke(self, plan, log, code, *flags, human=False):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -59,6 +59,8 @@ class EvidenceTest(unittest.TestCase):
                     self.assertTrue(issue["code"])
             return data
 
+
+class EvidenceTest(EvidenceCli):
     def test_completed_and_traceable(self):
         for flags in [(), ("--complete",)]:
             data = self.invoke(DONE, LOG, 0, *flags)
@@ -221,6 +223,61 @@ class EvidenceTest(unittest.TestCase):
     def test_joined_attempts_cannot_hide_regression(self):
         combined = LOG.rstrip() + C3.replace("pass", "fail")
         self.invoke(DONE, combined, 1, "--complete")
+
+    def test_damaged_failure_cannot_leave_a_green_journal(self):
+        failure = "- Доказательство C3 · R2 · F2 · fail — Повторить поиск → Нет совпадений.\n"
+        for row in [failure.replace("Доказательство", "Доказательство:"),
+                    "Повторный запуск." + failure]:
+            with self.subTest(row=row):
+                journal = LOG + row
+                data = self.invoke(DONE, journal, 1, "--complete")
+                self.assertIn(("what_done.md", line_of(journal, row), "evidence_format"),
+                              {(Path(i["path"]).name, i["line"], i["code"]) for i in data["issues"]})
+                self.assertEqual(data["coverage"]["confirmed"], 2)
+
+    def test_unclosed_markdown_cannot_hide_work_or_failures(self):
+        for opening in ["<!--", "```text", "~~~"]:
+            for plan, journal, name in [
+                (DONE, LOG + opening + "\n" + C2.replace("pass", "fail"), "what_done.md"),
+                (DONE + opening + "\n- [ ] Повторить запуск.", LOG, "plan.md"),
+            ]:
+                with self.subTest(opening=opening, name=name):
+                    data = self.invoke(plan, journal, 1, "--complete")
+                    self.assertIn((name, "markdown"),
+                                  {(Path(i["path"]).name, i["code"]) for i in data["issues"]})
+
+    def test_inline_triple_backticks_cannot_hide_failure(self):
+        sample = "\n```пример```\n"
+        self.invoke(DONE, LOG + sample, 0, "--complete")
+        journal = LOG + sample + C3.replace("pass", "fail") + "\n```\n```код```\n```\n"
+        data = self.invoke(DONE, journal, 1, "--complete")
+        self.assertEqual(data["coverage"]["confirmed"], 2)
+
+    def test_damaged_or_misplaced_requirement_cannot_disappear(self):
+        text = "R6 — Проверить на Windows."
+        original = "- R2 — Поиск по тексту."
+        for prefix in ["\n1. ", "\n1) ", "- ", "\n## Дополнительно\n- "]:
+            with self.subTest(prefix=prefix):
+                plan = DONE.replace(original, original + prefix + text)
+                data = self.invoke(plan, LOG, 1, "--complete")
+                self.assertIn(("plan.md", line_of(plan, text), "requirement"),
+                              {(Path(i["path"]).name, i["line"], i["code"]) for i in data["issues"]})
+
+    def test_examples_are_not_damaged_records_or_requirements(self):
+        def examples(row):
+            return f"Пример `{row}`.\n<!--\n{row}\n-->\n```markdown\n{row}\n```\n"
+
+        plan = DONE + "## Пояснения\nСвязь R1 с R2 описана выше.\n" + examples("- R6 — Проверить на Windows.")
+        journal = LOG + "Результат C3 · R2 · F2 описан выше.\n" + examples(C3.strip().replace("pass", "fail"))
+        self.invoke(plan, journal, 0, "--complete")
+
+    def test_numbered_declarations_and_plain_references(self):
+        for row in ["1. R3 - Проверить Windows.", "1) R3: Проверить Windows.", "2. R3 Уточнить размер."]:
+            with self.subTest(row=row):
+                plan = DONE.replace("## Требования", "## Требования\n" + row)
+                self.invoke(plan, LOG, 1, "--complete")
+        notes = "## Заметки\nРеализовать R1. R2 — во второй фазе. Диапазон R1-R2 — релиз 1.\n"
+        self.invoke(DONE + notes, LOG, 0, "--complete")
 
     def test_inline_parameters_and_criterion_placeholders(self):
         log = LOG.replace("Прочитать файл", '`grep "<title>" index.html`')
