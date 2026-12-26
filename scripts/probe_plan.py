@@ -15,7 +15,7 @@ VALIDATOR = PLANNING / "scripts/validate-plan.py"
 SCOPE = PLANNING / "scripts/scope.py"
 RUN_CHECK = PLANNING / "scripts/run-check.py"
 PLANNING_SCRIPTS = (
-    VALIDATOR, SCOPE, RUN_CHECK,
+    VALIDATOR, SCOPE, RUN_CHECK, PLANNING / "scripts/behavior.py",
     PLANNING / "scripts/runs.py", PLANNING / "scripts/workspace.py", PLANNING / "scripts/execute.py",
 )
 SCRIPTS = (*PLANNING_SCRIPTS, Path("skills/architecture/scripts/validate-registry.py"))
@@ -165,6 +165,32 @@ def probe_run(plugin, path, ready, partial):
     run()
     if invoke(script, path, *flags)["coverage"]["confirmed"] != 3:
         raise SystemExit(f"{script} — успешный повтор не восстановил подтверждение C2")
+
+
+def probe_behavior(plugin):
+    """Test the additional dependency in a build environment, not the stdlib smoke test."""
+    with tempfile.TemporaryDirectory(prefix="devflow-scenarios-") as tmp:
+        root = Path(tmp)
+        path = root / "docs/tasks/1-search/plan.md"
+        path.parent.mkdir(parents=True)
+        path.with_name("what_done.md").touch()
+        skill = (plugin / PLANNING / "SKILL.md").read_text(encoding="utf-8")
+        sample = re.search(r"^```markdown\n(.*?)^```$", skill, re.M | re.S)
+        if not sample or "[run] " not in sample[1]:
+            raise SystemExit("Нужен пример v3 с [run] в planning")
+        path.write_text(sample[1].replace("[run] ", "[run] [S1] "), encoding="utf-8")
+        feature = root / "docs/behavior/search.feature"
+        feature.parent.mkdir()
+        feature.write_text("Feature: Search\n  @S1\n  Scenario: Find\n    Then one match\n", encoding="utf-8")
+        command = [sys.executable, "-I", "-B", plugin / VALIDATOR, path, "--json", "--brief"]
+        first = subprocess.check_output([*command, "--init-scope", "--source", "Проба ZIP"], cwd=root, timeout=10)
+        if json.loads(first)["open"] != ["C1"]:
+            raise SystemExit("Проверьте краткий отчёт v3")
+        feature.write_text(feature.read_text(encoding="utf-8").replace("one", "no"), encoding="utf-8")
+        check = subprocess.run(command, cwd=root, capture_output=True, timeout=10)
+        if check.returncode != 1 or json.loads(check.stdout)["issues"][0]["code"] != "scope_drift":
+            raise SystemExit("Не замечена подмена связанного сценария")
+    print("Gherkin — изменение S1 обнаружено в кратком режиме.")
 
 
 def probe_plan(plugin):

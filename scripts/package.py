@@ -7,7 +7,7 @@ import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from probe_plan import SCRIPTS, probe_plan
+from probe_plan import SCRIPTS, probe_behavior, probe_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
@@ -61,6 +61,7 @@ def main():
             package.extractall(dest)
         validate("--plugin", str(dest))
         probe_plan(dest)
+        probe_behavior(dest)
         archive.replace(output)
     print(f"{output} — файлов {len(files)}")
 

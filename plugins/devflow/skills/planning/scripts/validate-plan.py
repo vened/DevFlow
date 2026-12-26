@@ -17,6 +17,7 @@ MARKER_V3 = "<!-- devflow:plan-v3 -->"
 FINAL_LINKS = "<!-- devflow:final-links -->"
 CID = r"C[1-9][0-9]*"
 FINAL_LINK = re.compile(rf"По ({CID})\s*—\s*(.*)")
+SCENARIOS = re.compile(r"\[(S[1-9][0-9]*(?:,\s*S[1-9][0-9]*)*)\](?:\s+|$)")
 # A list marker followed by a declaration, including one glued to another line.
 DECLARATION = re.compile(r"(?:[-*+]\s+|(?<!\w)\d+[.)]\s*)R\d+\b\s*[—–:-]")
 STATUSES = ("draft", "ready", "in_progress", "blocked", "done")
@@ -117,6 +118,7 @@ class Plan:
         self.scope = None
         self.requirement_text = {}
         self.criterion_text = {}
+        self.scenarios = {}
         self.final_text = {}
         self.require_complete = False
         self.required_runs = set()
@@ -302,6 +304,8 @@ class Plan:
                 if self.v3 and body.startswith("[run]"):
                     self.required_runs.add(cid)
                     self.content(line, body[5:].strip(), cid)
+                if self.v3:
+                    self.scenario_refs(link, body.removeprefix("[run]").lstrip())
                 if cid in self.criteria:
                     prior = self.criteria[cid]["line"]
                     self.issue(line, "duplicate", f"Критерий {cid} уже объявлен на строке {prior}.")
@@ -313,6 +317,48 @@ class Plan:
             self.check_done(line, link["checked"], f"{link['criterion']} · {label}" if self.v2 else label)
         if not self.links:
             self.issue(self.sections.get(name, (1,))[0], "criterion", "Нет критериев приёмки R · F.")
+
+    def scenario_refs(self, link, text):
+        line, cid = link["line"], link["criterion"]
+        refs = SCENARIOS.match(text)
+        if refs:
+            ids = [s.strip() for s in refs[1].split(",")]
+            if len(set(ids)) != len(ids):
+                self.issue(line, "scenario", f"{cid} — повтор сценария.")
+            link["scenarios"] = ids
+            text = text[refs.end():]
+            self.content(line, text, cid)
+            if text.startswith("[run]"):
+                self.issue(line, "scenario", f"{cid} — [run] ставится перед списком сценариев.")
+        if re.match(r"\[\s*@?[Ss](?:\s*\d|\s*[,\]])", text):
+            self.issue(line, "scenario", f"{cid} — нужен один список вида [S1,S2] перед описанием.")
+
+    def load_behavior(self):
+        refs = [link for link in self.links if "scenarios" in link]
+        if not refs:
+            return 0
+        line = refs[0]["line"]
+        task = self.path.absolute()
+        if task.parts[-4:-2] != ("docs", "tasks") or task.name != "plan.md":
+            self.issue(line, "scenario", "Для ссылок на сценарии нужен docs/tasks/N-slug/plan.md.")
+            return 1
+        root = task.parents[2] / "behavior"
+        try:
+            module = run_path(str(Path(__file__).resolve().with_name("behavior.py")))
+            catalog = module["catalog"](root)
+        except ImportError:
+            self.issue(line, "dependency", "Для сценариев установите gherkin-official==33.1.0 в Python валидатора.")
+            return 2
+        except (OSError, ValueError) as exc:
+            self.issue(line, "scenario", str(exc), path=root)
+            return 2 if isinstance(exc, OSError) else 1
+        for link in refs:
+            for sid in link["scenarios"]:
+                if sid not in catalog:
+                    self.issue(link["line"], "scenario", f"{link['criterion']} — нет @{sid} в {root}.")
+                else:
+                    self.scenarios[sid] = catalog[sid]
+        return int(bool(self.issues))
 
     def structure(self):
         if not self.title:
@@ -633,6 +679,10 @@ def validate(path, strict, complete, args=None):
     plan.structure()
     plan.relations()
     plan.cycles()
+    if plan.v3:
+        error = plan.load_behavior()
+        if error:
+            return plan, error
     for spec in args.require_run:
         cid, sep, expected = spec.partition("=")
         plan.required_runs.add(cid)
@@ -680,9 +730,47 @@ def validate(path, strict, complete, args=None):
     return plan, int(bool(plan.issues))
 
 
-def report(path, plan, code, as_json):
+def brief_report(path, plan, code, complete, coverage, as_json):
+    result = ("valid", "invalid", "error", "legacy")[code]
+    scope = plan.scope
+    opened = [cid for cid, link in plan.criteria.items() if not link["checked"]]
+    if as_json:
+        runs = {}
+        for cid, link in plan.criteria.items():
+            evidence = link.get("evidence") or {}
+            if "run" in evidence:
+                run = evidence["run"]
+                runs[cid] = {"id": run["run_id"], "status": evidence["status"], "hash": run["hash"],
+                             "environment": run["environment"], "commit": run["commit"],
+                             "command": run["command"], "inputs": run["inputs"], "tests": run["tests"]}
+        print(json.dumps({
+            "path": str(path) if path else None, "result": result, "status": plan.status,
+            "complete": complete, "coverage": coverage, "open": opened, "runs": runs,
+            "scope": {k: scope[k] for k in ("revision", "head", "stale", "retired")} if scope else None,
+            "issues": plan.issues,
+        }, ensure_ascii=False))
+        return
+    fields = [str(path), result, plan.status or "—"]
+    if scope:
+        fields.append(f"v{scope['revision']}")
+    if coverage:
+        fields.append(f"{coverage['confirmed']}/{coverage['total']} C")
+    if plan.scenarios:
+        fields.append(f"{len(plan.scenarios)} S")
+    fields.append("завершено" if complete else "завершение не подтверждено")
+    if plan.issues:
+        first = plan.issues[0]
+        fields.append(f"{first['path']}:{first['line']} [{first['code']}] {first['message'][:240]}")
+        if len(plan.issues) > 1:
+            fields.append(f"ещё {len(plan.issues) - 1}, подробнее без --brief")
+    print(" · ".join(fields).replace("\n", " "), file=sys.stderr if code else sys.stdout)
+
+
+def report(path, plan, code, as_json, brief=False):
     complete = plan.v2 and code == 0 and plan.status == "done"
     coverage = plan.coverage()
+    if brief:
+        return brief_report(path, plan, code, complete, coverage, as_json)
     if as_json:
         print(json.dumps({
             "path": str(path) if path is not None else None, "result": ("valid", "invalid", "error", "legacy")[code],
@@ -690,6 +778,7 @@ def report(path, plan, code, as_json):
             "links": plan.links, "issues": plan.issues, "complete": complete, "coverage": coverage,
             "final_checks": plan.final_checks if plan.v2 else None,
             "scope": plan.scope,
+            **({"scenarios": plan.scenarios} if plan.scenarios else {}),
             "verification_scope": ("structure_journal_and_scope" if plan.scope else "structure_and_journal"
                                    if plan.v2 else "structure" if plan.status else None),
         }, ensure_ascii=False))
@@ -701,6 +790,8 @@ def report(path, plan, code, as_json):
         print(f"{path} — структура и связи корректны ({plan.status}). "
               f"Требований {len(plan.requirements)}, фаз {len(plan.phases)}, "
               f"критериев {len(plan.links)}.")
+    if plan.scenarios:
+        print("Сценарии (без исполнения) — " + ", ".join(plan.scenarios), file=sys.stderr if code else sys.stdout)
     if coverage is not None:
         stream = sys.stderr if code else sys.stdout
         if plan.scope:
@@ -756,7 +847,7 @@ class Parser(argparse.ArgumentParser):
         if "--json" in sys.argv[1:]:
             plan = Plan()
             plan.issue(1, "usage", f"Проверьте аргументы команды. {message}")
-            report(None, plan, 2, True)
+            report(None, plan, 2, True, "--brief" in sys.argv[1:])
             self.exit(2)
         super().error(message)
 
@@ -778,6 +869,7 @@ def arguments():
     parser.add_argument("--require-scope", action="store_true", help="требовать v3 с историей")
     parser.add_argument("--scope-head", metavar="SHA256", help="сверить внешнюю контрольную сумму последней версии")
     parser.add_argument("--strict", action="store_true", help="применять v1 и без метки")
+    parser.add_argument("--brief", action="store_true", help="краткая сводка без истории и списка файлов")
     parser.add_argument("--json", action="store_true", help="вывести один JSON-объект")
     return parser
 
@@ -798,7 +890,7 @@ def main():
     if args.scope_head is not None and not re.fullmatch(r"[a-f0-9]{64}", args.scope_head):
         parser.error("--scope-head требует 64 шестнадцатеричные цифры в нижнем регистре.")
     plan, code = validate(args.path, args.strict, args.complete, args)
-    report(args.path, plan, code, args.json)
+    report(args.path, plan, code, args.json, args.brief)
     return code
 
 

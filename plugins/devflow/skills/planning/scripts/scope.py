@@ -34,6 +34,8 @@ def snapshot(plan):
     for cid, link in plan.criteria.items():
         items[cid] = {"requirement": link["requirement"], "phase": link["phase"],
                       "text": plan.criterion_text[cid], "final": plan.final_text.get(cid)}
+        if "scenarios" in link:
+            items[cid]["scenarios"] = {sid: plan.scenarios[sid]["hash"] for sid in link["scenarios"]}
     return items
 
 

@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/devflow"
-RUN_SCRIPTS = ("run-check.py", "runs.py", "workspace.py", "execute.py")
+RUN_SCRIPTS = ("run-check.py", "runs.py", "workspace.py", "execute.py", "behavior.py")
 
 
 def run(*args):
@@ -27,6 +27,17 @@ class PackageTest(unittest.TestCase):
     def test_portable(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_short_default_route(self):
+        skills = self.plugin / "skills"
+        route = [(skills / name / "SKILL.md").read_text(encoding="utf-8")
+                 for name in ("planning", "dev", "review", "release")]
+        # Offline size guard, independent of the model's tokenizer.
+        self.assertLess(sum(map(len, route[:3])), 16000)
+        self.assertLess(len(route[3]), 5500)
+        for text in route:
+            self.assertIn("--brief", text)
+            self.assertIn("references/behavior.md", text)
 
     def test_no_standalone_prompt(self):
         path = self.plugin / "skills/review/agents/openai.yaml"

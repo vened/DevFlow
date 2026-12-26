@@ -11,18 +11,19 @@ plan complete:
 	$(PYTHON) -B $(VALIDATOR) $(if $(filter complete,$@),--complete) -- "$$PLAN"
 
 plans:
-	@set -e; for file in docs/tasks/*/plan.md; do \
-		$(PYTHON) -B $(VALIDATOR) "$$file"; \
-	done
+	$(PYTHON) -B scripts/check_plans.py
 
 check: plans
+# package.py already checks the source tree before checking the ZIP.
+ifeq ($(filter package,$(MAKECMDGOALS)),)
 	$(PYTHON) -B scripts/check.py
+endif
 
 unit:
-	$(PYTHON) -B -m unittest discover -s tests -v
+	$(PYTHON) -B -m unittest discover -s tests
 
 smoke:
 	$(PYTHON) -B scripts/smoke.py
 
-package: plans
+package: plans $(filter test unit smoke,$(MAKECMDGOALS))
 	$(PYTHON) -B scripts/package.py
