@@ -108,8 +108,8 @@ def test(work):
     expected = {"devflow:" + name for name in SKILLS}
     active = [s for s in listing["skills"] if s.get("pluginId") == PLUGIN_ID]
     for group in (detail["skills"], active):
-        require(len(group) == len(expected) == 6 and {s["name"] for s in group} == expected,
-                "В Codex видны не все шесть скиллов или есть дубликаты")
+        require(len(group) == len(expected) == 7 and {s["name"] for s in group} == expected,
+                "В Codex видны не все семь скиллов или есть дубликаты")
         for skill in group:
             name = skill["name"]
             require(skill["enabled"] and "$" + name in skill["interface"]["defaultPrompt"],

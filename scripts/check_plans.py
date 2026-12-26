@@ -9,7 +9,10 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = ROOT / "plugins/devflow/skills/planning/scripts/validate-plan.py"
 # Only tasks whose acceptance depends on source files from a previous release.
-ARCHIVED = {"5-check-runs": ("v0.5.0", "068a670b9b2f71358456e4d3079463c15c13e77c")}
+ARCHIVED = {
+    "5-check-runs": ("v0.5.0", "068a670b9b2f71358456e4d3079463c15c13e77c"),
+    "6-behavior": ("v0.6.0", "d426cd5ac1d94743db55bf1ed7ff31b0c4b318ba"),
+}
 
 
 def check(plan, *options):
@@ -18,7 +21,7 @@ def check(plan, *options):
 
 def archived(plan, version, commit):
     print(f"{plan} — сверка с {version} ({commit[:7]})", flush=True)
-    data = subprocess.check_output(["git", "archive", "--format=zip", commit, "docs", "plugins", "tests"], cwd=ROOT)
+    data = subprocess.check_output(["git", "archive", "--format=zip", commit], cwd=ROOT)
     with tempfile.TemporaryDirectory() as tmp, ZipFile(BytesIO(data)) as archive:
         archive.extractall(tmp)
         for member in archive.infolist():

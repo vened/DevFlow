@@ -65,6 +65,18 @@ class PackageTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scope.py", result.stderr)
 
+    def test_backlog_scripts_are_required(self):
+        for name in ("backlog.py", "registry.py"):
+            with self.subTest(name=name):
+                path = self.plugin / "skills/backlog/scripts" / name
+                removed = path.rename(self.plugin.parent / name)
+                try:
+                    result = self.check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
+                finally:
+                    removed.rename(path)
+
     def test_probe_rejects_different_scope_module(self):
         module = self.plugin / "skills/planning/scripts/scope.py"
         module.write_text("# Посторонняя версия модуля\n", encoding="utf-8")

@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 
-SKILLS = {"architecture", "discovery", "planning", "dev", "review", "release"}
+SKILLS = {"architecture", "backlog", "discovery", "planning", "dev", "review", "release"}
+BACKLOG = Path("skills/backlog/scripts/backlog.py")
+BACKLOG_SCRIPTS = (BACKLOG, BACKLOG.with_name("registry.py"))
 PLANNING = Path("skills/planning")
 VALIDATOR = PLANNING / "scripts/validate-plan.py"
 SCOPE = PLANNING / "scripts/scope.py"
@@ -18,7 +20,7 @@ PLANNING_SCRIPTS = (
     VALIDATOR, SCOPE, RUN_CHECK, PLANNING / "scripts/behavior.py",
     PLANNING / "scripts/runs.py", PLANNING / "scripts/workspace.py", PLANNING / "scripts/execute.py",
 )
-SCRIPTS = (*PLANNING_SCRIPTS, Path("skills/architecture/scripts/validate-registry.py"))
+SCRIPTS = (*PLANNING_SCRIPTS, *BACKLOG_SCRIPTS, Path("skills/architecture/scripts/validate-registry.py"))
 EXAMPLE = PLANNING / "references/plan-format.md"
 
 
@@ -193,16 +195,41 @@ def probe_behavior(plugin):
     print("Gherkin — изменение S1 обнаружено в кратком режиме.")
 
 
+def probe_backlog(plugin):
+    with tempfile.TemporaryDirectory(prefix="devflow-backlog-") as tmp:
+        root = Path(tmp)
+        path = root / "docs/backlog.md"
+
+        def cli(*args, code=0):
+            return call_json(plugin / BACKLOG, root, path, "--json", *args, code=code)
+
+        for title in ("Поиск", "Экспорт"):
+            cli("--add", title, "--source", "Проба", "--result", "Проверка выбора")
+        before = path.read_bytes()
+        selected = cli("--select", "Экспорт")["items"]
+        if ([i["id"] for i in selected] != [2] or selected[0]["action"] != "planning"
+                or before != path.read_bytes() or (root / "docs/tasks").exists()):
+            raise SystemExit("Ошибка отложенного планирования")
+        cli("--edit", "1", "--depends", "2")
+        before = path.read_bytes()
+        cli("--edit", "2", "--depends", "1", code=1)
+        cli("--select", "1", code=1)
+        if path.read_bytes() != before:
+            raise SystemExit("Неудачная операция изменила бэклог")
+    print("Бэклог — проверены выбор второй задачи, зависимость и отказ при цикле.")
+
+
 def probe_plan(plugin):
     plugin = plugin.resolve()
     source = Path(__file__).resolve().parents[1] / "plugins/devflow"
-    for resource in PLANNING_SCRIPTS:
+    for resource in (*PLANNING_SCRIPTS, *BACKLOG_SCRIPTS):
         target = (plugin / resource).resolve()
         original = source / resource
         if (not target.is_relative_to(plugin) or not target.is_file()
                 or not original.is_file() or target.read_bytes() != original.read_bytes()):
             raise SystemExit(f"{target} — файл отсутствует или отличается от проверяемого исходника")
     script = plugin / VALIDATOR
+    probe_backlog(plugin)
 
     reference = (plugin / EXAMPLE).read_text(encoding="utf-8")
     blocks = re.findall(r"^```markdown\n(.*?)^```$", reference, re.M | re.S)
