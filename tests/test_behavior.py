@@ -1,12 +1,14 @@
 """Plan v3 and release handoff through the public CLIs."""
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from test_catalog import FEATURE, RU
+from test_plan import ROOT
 from test_scope import BASE_V3, INIT, LOG, RECORD, SCRIPT, V3, finish
 
 LINKED = (BASE_V3.replace("Файл в UTF-8.", "[S2,S3] Файл в UTF-8.").replace("Слово найдено.", "[S1] Слово найдено.")
@@ -43,6 +45,16 @@ class BehaviorPlan(unittest.TestCase):
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr if human else json.loads(result.stdout)
+
+    def test_devflow_catalog_allows_manual_acceptance_without_cucumber(self):
+        self.directory.rename(self.root / "sample")
+        shutil.copytree(ROOT / "docs/behavior", self.directory, symlinks=True)
+        data = self.invoke(LINKED, *INIT)
+        for link in data["links"]:
+            self.assertNotIn("cucumber", link)
+            self.assertFalse(link["require_run"])
+        self.journal.write_text(LOG, encoding="utf-8")
+        self.assertTrue(self.invoke(finish(LINKED), "--complete")["complete"])
 
     def test_scoped_scenarios_and_reapproval(self):
         data = self.invoke(LINKED, *INIT)

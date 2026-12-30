@@ -14,6 +14,7 @@ ARCHIVED = {
     "6-behavior": ("v0.6.0", "d426cd5ac1d94743db55bf1ed7ff31b0c4b318ba"),
     "7-backlog": ("v0.7.0", "45595d3d6f1d12ab654c06d3786762ebe8413c4c"),
     "8-required-scenarios": ("v0.8.0", "127b12578fd208b130f2ccbb662c6953bfc8fac9"),
+    "10-cucumber": ("v0.9.0", "512516ac88f138ee655bc3ba08cdb1556729595e"),
 }
 
 
