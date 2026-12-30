@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 
@@ -25,6 +26,42 @@ def unique_fields(pairs):
     return fields
 
 
+def connect_cucumber(plan, entries, writing):
+    """Only opt in on an explicit scope write. A saved requirement survives config removal."""
+    connected = any(k.startswith("C") and "cucumber" in v
+                    for entry in entries for k, v in entry["items"].items())
+    if not connected and not (writing and plan.scenarios):
+        return
+    if plan.path.absolute().parts[-4:-2] != ("docs", "tasks"):
+        plan.issue(1, "cucumber_config", "Подключённый план должен оставаться в docs/tasks/N-slug.")
+        return
+    config = plan.path.absolute().parents[2] / "behavior/cucumber.json"
+    try:
+        if config.parent.is_symlink() or config.parent.parent.is_symlink():
+            raise ValueError("Каталог поведения не должен быть ссылкой.")
+        try:
+            info = config.lstat()
+        except FileNotFoundError:
+            if connected:
+                raise ValueError("Восстановите файл подключения Cucumber.")
+            return
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Для подключения Cucumber нужен обычный файл без ссылок.")
+        data = json.loads(config.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+        if (not isinstance(data, dict) or set(data) != {"inputs"} or not isinstance(data["inputs"], list)
+                or not data["inputs"] or any(not isinstance(p, str) or not p.strip() or "\0" in p
+                                             or Path(p).anchor or ".." in Path(p).parts for p in data["inputs"])):
+            raise ValueError('Укажите входы Cucumber от корня проекта, например {"inputs":["steps"]}.')
+    except (OSError, ValueError, RecursionError) as exc:
+        plan.issue(1, "cucumber_config", f"Ошибка подключения Cucumber. {exc}", path=config)
+        return
+    plan.cucumber_inputs = sorted(set(data["inputs"]))
+    for cid, link in plan.criteria.items():
+        if link.get("scenarios"):
+            link["cucumber"] = True
+            plan.required_runs.add(cid)
+
+
 def snapshot(plan):
     """Use parsed values only. Locations, progress, notes and Markdown examples are not scope."""
     items = {"goal": "\n".join(text for _, text in plan.sections.get("Цель и границы", (1, []))[1])}
@@ -38,6 +75,8 @@ def snapshot(plan):
                       "text": plan.criterion_text[cid], "final": plan.final_text.get(cid)}
         if "scenarios" in link:
             items[cid]["scenarios"] = {sid: plan.scenarios[sid]["hash"] for sid in link["scenarios"]}
+            if link.get("cucumber"):
+                items[cid]["cucumber"] = plan.cucumber_inputs
     return items
 
 
@@ -107,6 +146,10 @@ def check_items(items):
                      and value["requirement"].startswith("R") and value["requirement"] in items
                      and value["phase"].startswith("F") and value["phase"] in items
                      and (value["final"] is None or isinstance(value["final"], str)))
+            if valid and "cucumber" in value:
+                valid = (isinstance(value["cucumber"], list) and value["cucumber"]
+                         and all(isinstance(p, str) and p for p in value["cucumber"])
+                         and isinstance(value.get("scenarios"), dict) and value["scenarios"])
         else:
             valid = (isinstance(value, dict) and isinstance(value.get("dependencies"), list)
                      and all(isinstance(value.get(field), str) for field in ("ready", "check")))
@@ -318,6 +361,7 @@ def prepare(plan, records, args):
                    for _, row in plan.sections.get("Поведение", (None, []))[1])
     if args.init_scope or classified or proposed:
         plan.check_behavior()
+    connect_cucumber(plan, h.entries, args.init_scope or args.record_change)
     current = snapshot(plan)
     if args.record_change or args.init_scope:
         if plan.issues:

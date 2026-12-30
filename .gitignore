@@ -7,3 +7,4 @@ __pycache__/
 .env.*
 /.codex/
 .idea
+/tests/cucumber/node_modules/

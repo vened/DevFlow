@@ -60,9 +60,20 @@ def valid_output(info):
             and re.fullmatch("[a-f0-9]{64}", info["sha256"]))
 
 
+def cucumber_counts(statuses, run_passed):
+    """Count scenario IDs, including an outline only once after checking all its rows."""
+    passed = sum(s == "passed" for s in statuses.values())
+    skipped = sum(s in ("missing", "skipped") for s in statuses.values())
+    counts = {"passed": passed, "skipped": skipped, "failed": len(statuses) - passed - skipped,
+              "scenarios": statuses}
+    if run_passed is not None:
+        counts["run_passed"] = run_passed
+    return counts
+
+
 def valid_result(data):
     code, error, counts = data["exit_code"], data["error"], data["tests"]
-    if data["test_mode"] not in (None, "unittest"):
+    if data["test_mode"] not in (None, "unittest", "cucumber"):
         return False
     if code is None:
         return error in ("timeout", "spawn", "interrupted") and counts is None
@@ -70,6 +81,18 @@ def valid_result(data):
         return False
     if data["test_mode"] is None:
         return counts is None and error is None
+    if data["test_mode"] == "cucumber":
+        statuses = counts.get("scenarios") if isinstance(counts, dict) else None
+        allowed = {"passed", "missing", "skipped", "undefined", "pending", "ambiguous", "failed", "invalid"}
+        if (not isinstance(statuses, dict) or not statuses or not all(s in allowed for s in statuses.values())
+                or not all(natural(counts.get(k)) for k in ("passed", "failed", "skipped"))
+                or ("run_passed" in counts and type(counts["run_passed"]) is not bool)
+                or counts != cucumber_counts(statuses, counts.get("run_passed"))):
+            return False
+        # Early reports did not record the overall outcome. Keep them readable,
+        # but check_evidence requires a new run before acceptance.
+        bad = code == 0 and (counts.get("run_passed") is False or counts["passed"] != len(statuses))
+        return error == ("test_report" if bad else None)
     if counts is None:
         return error == "test_report"
     if (not isinstance(counts, dict) or set(counts) != {"passed", "failed", "skipped"}
@@ -110,6 +133,13 @@ def parse(text, history, number, seen):
             or not all(valid_output(data[key]) for key in ("stdout", "stderr"))
             or data["result"] != outcome(data)):
         raise ValueError("Некорректные данные запуска.")
+    item = history.entries[version - 1]["items"][cid]
+    if bool(item.get("cucumber")) != (data["test_mode"] == "cucumber"):
+        raise ValueError("Формат проверки не совпадает с постановкой.")
+    if item.get("cucumber"):
+        if (not set(item["cucumber"]).issubset(data["inputs"]) or "docs/behavior/cucumber.json" not in files
+                or (data["tests"] is not None and data["tests"]["scenarios"].keys() != item["scenarios"].keys())):
+            raise ValueError("Подключение или состав сценариев изменены.")
     seen.add(data["run_id"])
     return data
 
@@ -134,6 +164,10 @@ def summary(data):
     details = [data["result"], f'код {data["exit_code"]}' if data["exit_code"] is not None else "нет кода"]
     if counts:
         details.append("прошло {passed}, не прошло {failed}, пропущено {skipped}".format(**counts))
+        if "scenarios" in counts:
+            if not counts.get("run_passed"):
+                details.append("общий запуск Cucumber не подтверждён")
+            details.extend(f"{sid}={status}" for sid, status in counts["scenarios"].items())
     if data["error"]:
         details.append(data["error"])
     if data["inputs_changed"]:

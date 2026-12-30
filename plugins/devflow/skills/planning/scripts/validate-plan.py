@@ -120,6 +120,8 @@ class Plan:
         self.requirement_text = {}
         self.criterion_text = {}
         self.scenarios = {}
+        self.sources = {}
+        self.cucumber_inputs = []
         self.behavior = {}
         self.indented_decisions = set()
         self.final_text = {}
@@ -350,7 +352,7 @@ class Plan:
         root = task.parents[2] / "behavior"
         try:
             module = run_path(str(Path(__file__).resolve().with_name("behavior.py")))
-            catalog = module["catalog"](root)
+            catalog = module["catalog"](root, sources=self.sources)
         except ImportError:
             self.issue(line, "dependency", "Для сценариев установите gherkin-official==33.1.0 в Python валидатора.")
             return 2
@@ -700,10 +702,12 @@ def check_evidence(plan, journal, history, runs):
                 evidence["status"] = "run_hash"
             continue
         if evidence and evidence["status"] == "pass" and cid in plan.required_runs:
-            if evidence["source"] != "run":
+            if evidence["source"] != "run" or (link.get("cucumber") and
+                    not (evidence["run"].get("tests") or {}).get("run_passed")):
                 evidence["status"] = "run_required"
                 if link["checked"]:
-                    plan.issue(link["line"], "run_required", f"{cid} — требуется успешный запуск run-check.py.")
+                    mode = " --tests cucumber" if link.get("cucumber") else ""
+                    plan.issue(link["line"], "run_required", f"{cid} — требуется успешный запуск run-check.py{mode}.")
                 continue
             data = evidence["run"]
             changed, unreadable = runs["differences"](plan.path, data["inputs"], data["files"])
@@ -873,7 +877,8 @@ def report(path, plan, code, as_json, brief=False):
               f"Требований {len(plan.requirements)}, фаз {len(plan.phases)}, "
               f"критериев {len(plan.links)}.")
     if plan.scenarios:
-        print("Сценарии (без исполнения) — " + ", ".join(plan.scenarios), file=sys.stderr if code else sys.stdout)
+        label = "Обязательные сценарии Cucumber" if plan.cucumber_inputs else "Сценарии (без исполнения)"
+        print(label + " — " + ", ".join(plan.scenarios), file=sys.stderr if code else sys.stdout)
     if coverage is not None:
         stream = sys.stderr if code else sys.stdout
         if plan.scope:

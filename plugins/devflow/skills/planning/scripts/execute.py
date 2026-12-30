@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import signal
 import subprocess
 from tempfile import TemporaryFile
@@ -115,9 +116,13 @@ def _run(argv, cwd, timeout, stdout, stderr):
             return None, "interrupted" if isinstance(exc, KeyboardInterrupt) else "timeout"
 
 
-def execute(argv: list[str], cwd: Path, timeout: float, tests: Optional[str]) -> dict:
-    if tests not in (None, "unittest"):
+def execute(argv: list[str], cwd: Path, timeout: float, tests: Optional[str], *, expected=None) -> dict:
+    if tests not in (None, "unittest", "cucumber"):
         raise ValueError("Неизвестный формат отчёта.")
+    if tests == "cucumber":
+        if not expected:
+            raise ValueError("Для Cucumber нужны связанные сценарии.")
+        report = run_path(str(Path(__file__).resolve().with_name("cucumber.py")))["report"]
     counts = None
     with TemporaryFile() as stdout, TemporaryFile() as stderr:
         code, error = _run(argv, cwd, timeout, stdout, stderr)
@@ -125,5 +130,12 @@ def execute(argv: list[str], cwd: Path, timeout: float, tests: Optional[str]) ->
             counts = _unittest_report(stderr)
             if counts is None or (code == 0 and (not counts["passed"] or counts["failed"])):
                 error = "test_report"
-        return {"exit_code": code, "error": error, "stdout": _fingerprint(stdout),
-                "stderr": _fingerprint(stderr), "tests": counts}
+        result = {"exit_code": code, "error": error, "stdout": _fingerprint(stdout),
+                  "stderr": _fingerprint(stderr), "tests": counts}
+        if error is None and tests == "cucumber":
+            try:
+                result["scenarios"], result["run_passed"] = report(stdout, expected)
+            except (ValueError, RecursionError, OverflowError):
+                result["scenarios"] = dict.fromkeys(expected, "invalid")
+                result["run_passed"] = False
+        return result

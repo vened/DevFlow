@@ -17,7 +17,7 @@ VALIDATOR = PLANNING / "scripts/validate-plan.py"
 SCOPE = PLANNING / "scripts/scope.py"
 RUN_CHECK = PLANNING / "scripts/run-check.py"
 PLANNING_SCRIPTS = (
-    VALIDATOR, SCOPE, RUN_CHECK, PLANNING / "scripts/behavior.py",
+    VALIDATOR, SCOPE, RUN_CHECK, PLANNING / "scripts/behavior.py", PLANNING / "scripts/cucumber.py",
     PLANNING / "scripts/runs.py", PLANNING / "scripts/workspace.py", PLANNING / "scripts/execute.py",
 )
 SCRIPTS = (*PLANNING_SCRIPTS, *BACKLOG_SCRIPTS, Path("skills/architecture/scripts/validate-registry.py"))
@@ -196,15 +196,25 @@ def probe_behavior(plugin):
         if not example or "@S1" not in example[1]:
             raise SystemExit("Нужен связанный пример Gherkin из справки")
         feature.write_text(example[1], encoding="utf-8")
+        feature.with_name("cucumber.json").write_text('{"inputs":["steps.js"]}', encoding="utf-8")
+        (root / "steps.js").touch()
         command = [sys.executable, "-I", "-B", plugin / VALIDATOR, path, "--json", "--brief"]
         first = subprocess.check_output([*command, "--init-scope", "--source", "Проба ZIP"], cwd=root, timeout=10)
         if json.loads(first)["open"] != ["C1"]:
             raise SystemExit("Проверьте краткий отчёт v3")
+        empty = subprocess.run([sys.executable, "-I", "-B", plugin / RUN_CHECK, path, "--criterion", "C1",
+                                "--tests", "cucumber", "--json", "--", sys.executable, "-I", "-c", "pass"],
+                               cwd=root, capture_output=True, timeout=10)
+        if empty.returncode != 1 or json.loads(empty.stdout)["tests"]["scenarios"] != {"S1": "invalid"}:
+            raise SystemExit("Регистратор должен отклонить нулевой код без отчёта Cucumber")
+        brief = json.loads(subprocess.check_output(command, cwd=root, timeout=10))
+        if brief["runs"]["C1"]["status"] != "blocked":
+            raise SystemExit("В сводке пропущен отказ Cucumber")
         feature.write_text(example[1] + "    И список пуст\n", encoding="utf-8")
         check = subprocess.run(command, cwd=root, capture_output=True, timeout=10)
         if check.returncode != 1 or json.loads(check.stdout)["issues"][0]["code"] != "scope_drift":
             raise SystemExit("Не замечена подмена связанного сценария")
-    print("Gherkin — изменение S1 обнаружено в кратком режиме.")
+    print("Gherkin — обнаружено изменение S1. Команда без отчёта Cucumber не подтверждает C1.")
 
 
 def probe_backlog(plugin):

@@ -1,0 +1,7 @@
+{
+  "inputs": [
+    "plugins/devflow/skills/planning/scripts",
+    "requirements-dev.txt",
+    "tests/cucumber"
+  ]
+}

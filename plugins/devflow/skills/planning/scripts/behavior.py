@@ -36,10 +36,11 @@ def _features(directory):
                 if not os.path.samestat(info, os.fstat(f.fileno())):
                     raise ValueError(f"{path} — файл заменён при чтении.")
                 try:
-                    feature = Parser().parse(TextScanner(f.read())).get("feature")
+                    source = f.read()
+                    feature = Parser().parse(TextScanner(source)).get("feature")
                 except (ParserError, UnicodeError) as exc:
                     raise ValueError(f"{path} — ошибка чтения Gherkin в UTF-8. {exc}") from exc
-            yield path, feature
+            yield path, feature, source
 
 
 def _canonical(value):
@@ -117,16 +118,21 @@ def _scenarios(node, path, language, parents=()):
             _check_examples(scenario, path, language)
             content = _canonical([*parents, header, scenario])
             data = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            rows = [row["location"]["line"] for group in scenario["examples"] for row in group["tableBody"]]
+            background = sum(len(part.get("background", {}).get("steps", [])) for part in (*parents, header))
             yield sid, {"file": path.as_posix(), "line": line, "name": scenario["name"],
+                        "lines": rows or [line], "steps": background + len(scenario["steps"]),
                         "outcome": any(step.get("keywordType") == "Outcome" for step in scenario["steps"]),
                         "hash": hashlib.sha256(data.encode("utf-8")).hexdigest()}
 
 
-def catalog(root: Path) -> dict:
+def catalog(root: Path, *, sources=None) -> dict:
     if root.parent.is_symlink() or root.is_symlink():
         raise ValueError(f"{root} — нужен каталог без ссылок.")
     result = {}
-    for path, feature in _features(root):
+    for path, feature, source in _features(root):
+        if sources is not None:
+            sources[path.relative_to(root).as_posix()] = source
         if not feature or not feature["name"].strip():
             raise ValueError(f"{path} — нужна функциональность с названием.")
         if feature["language"] not in ("ru", "en"):
