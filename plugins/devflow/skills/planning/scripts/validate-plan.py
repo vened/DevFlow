@@ -22,6 +22,7 @@ SCENARIOS = re.compile(r"\[(S[1-9][0-9]*(?:,\s*S[1-9][0-9]*)*)\](?:\s+|$)")
 DECLARATION = re.compile(r"(?:[-*+]\s+|(?<!\w)\d+[.)]\s*)R\d+\b\s*[—–:-]")
 STATUSES = ("draft", "ready", "in_progress", "blocked", "done")
 RID = r"R[1-9][0-9]*"
+SID = r"S[1-9][0-9]*"
 FID = r"F[1-9][0-9]*"
 FIELDS = ("Основание", "Зависимости", "Работа", "Критерий готовности", "Обязательная проверка")
 CHECK = re.compile(r"- \[([ xX])\]\s+(.*)")
@@ -119,6 +120,8 @@ class Plan:
         self.requirement_text = {}
         self.criterion_text = {}
         self.scenarios = {}
+        self.behavior = {}
+        self.indented_decisions = set()
         self.final_text = {}
         self.require_complete = False
         self.required_runs = set()
@@ -162,6 +165,8 @@ class Plan:
                 self.require_final_links = True
                 continue
             acceptance = section in ("Критерии приёмки", "Требования и приёмка")
+            if section == "Поведение" and lines[line - 1][0].isspace():
+                self.indented_decisions.add(line)
             if self.v3 and (acceptance or section in ("Фазы", "Требования", "Финальные проверки")):
                 heading = text.startswith("## ") or (section == "Фазы" and text.startswith("### "))
                 if not heading and (not text.startswith("- ") or lines[line - 1][0].isspace()):
@@ -360,6 +365,51 @@ class Plan:
                     self.scenarios[sid] = catalog[sid]
         return int(bool(self.issues))
 
+    def check_behavior(self):
+        """Check the planner's decisions against actual C → S links, independently per R."""
+        if "Поведение" not in self.sections:
+            self.issue(1, "behavior_required", "Добавьте «## Поведение». Для каждого R укажите "
+                       "основной исход и отказы или причину технической правки.")
+            return
+        links = {rid: set() for rid in self.requirements}
+        for link in self.links:
+            if link["requirement"] in links:
+                links[link["requirement"]].update(link.get("scenarios", ()))
+        for line, text in self.section("Поведение"):
+            fields = [part.strip() for part in text.removeprefix("- ").split("·")]
+            if line in self.indented_decisions or not text.startswith("- ") or len(fields) not in (3, 4):
+                self.issue(line, "behavior_format", "Пример строки — «- R1 · основной S1 · отказы S2».")
+                continue
+            rids = self.ids(line, fields[0], RID, "R1, R2")
+            try:
+                decision = behavior_decision(fields[1:])
+            except ValueError as exc:
+                self.issue(line, "behavior_format", str(exc))
+                continue
+            if decision["kind"] == "behavior" and len(rids) != 1:
+                self.issue(line, "behavior_format", "Для каждого изменяемого правила укажите отдельный R.")
+                continue
+            for rid in rids:
+                if rid not in self.requirements or rid in self.behavior:
+                    self.issue(line, "behavior_requirement", f"{rid} — неизвестное или повторное требование.")
+                    continue
+                self.behavior[rid] = decision
+                if decision["kind"] == "technical":
+                    continue
+                expected = set(decision["main"] + decision["failures"])
+                for missing in sorted(expected - links[rid]):
+                    self.issue(line, "behavior_link", f"{rid} — свяжите {missing} с критерием этого требования.")
+                for extra in sorted(links[rid] - expected):
+                    self.issue(line, "behavior_link", f"{rid} — укажите роль {extra} в разделе «Поведение».")
+                for sid in sorted(expected & links[rid]):
+                    info = self.scenarios[sid]
+                    if not info["outcome"]:
+                        self.issue(line, "behavior_outcome", f"{rid} — у {sid} нет шага Тогда/Then "
+                                   f"({info['file']}:{info['line']}).")
+        for rid, line in self.requirements.items():
+            if rid not in self.behavior:
+                self.issue(line, "behavior_required", f"{rid} — нет решения в разделе «Поведение».")
+
     def structure(self):
         if not self.title:
             self.issue(1, "title", "Добавьте заголовок «# План — название».")
@@ -511,6 +561,37 @@ def substantive(value):
     """Reject blank fields, leftover prompts and bare assertions."""
     clean = plain_label(value)
     return bool(clean and not GENERIC.fullmatch(clean) and not PROMPT.search(mask_literals(value)))
+
+
+def behavior_decision(fields):
+    """Keep syntax and role checks deterministic. The reviewer checks meaning and omissions."""
+    def examples(field, role):
+        label, _, names = field.partition(" ")
+        ids = [s.strip() for s in names.split(",")]
+        if label != role or not all(re.fullmatch(SID, key) for key in ids):
+            raise ValueError(f"Для роли «{role}» укажите ID сценариев через запятую.")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Повтор ID в списке сценариев.")
+        return sorted(ids)
+
+    def reason(value):
+        if not substantive(value) or plain_label(value).casefold() in {
+            "нет", "причина", "позже", "none", "n/a", "не применимо", "неприменимо", "без отказов",
+        }:
+            raise ValueError("Объясните, почему сценарии или отказы неприменимы.")
+        return value
+
+    if fields[0] == "техническое" and len(fields) == 2:
+        return {"kind": "technical", "reason": reason(fields[1])}
+    main = examples(fields[0], "основной")
+    if len(fields) == 3 and fields[1] == "без отказов":
+        return {"kind": "behavior", "main": main, "failures": [], "reason": reason(fields[2])}
+    if len(fields) != 2 or fields[1] == "без отказов":
+        raise ValueError("Укажите «отказы S2» или «без отказов · причина».")
+    failures = examples(fields[1], "отказы")
+    if set(main).intersection(failures):
+        raise ValueError("Один сценарий нельзя одновременно считать основным исходом и отказом.")
+    return {"kind": "behavior", "main": main, "failures": failures}
 
 
 def read_evidence(plan, journal, lines, history=None):
@@ -778,6 +859,7 @@ def report(path, plan, code, as_json, brief=False):
             "links": plan.links, "issues": plan.issues, "complete": complete, "coverage": coverage,
             "final_checks": plan.final_checks if plan.v2 else None,
             "scope": plan.scope,
+            **({"behavior": plan.behavior} if plan.behavior else {}),
             **({"scenarios": plan.scenarios} if plan.scenarios else {}),
             "verification_scope": ("structure_journal_and_scope" if plan.scope else "structure_and_journal"
                                    if plan.v2 else "structure" if plan.status else None),

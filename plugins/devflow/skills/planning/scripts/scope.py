@@ -29,6 +29,8 @@ def snapshot(plan):
     """Use parsed values only. Locations, progress, notes and Markdown examples are not scope."""
     items = {"goal": "\n".join(text for _, text in plan.sections.get("Цель и границы", (1, []))[1])}
     items.update(plan.requirement_text)
+    for rid, decision in plan.behavior.items():
+        items[rid] = {"text": plan.requirement_text[rid], "behavior": decision}
     for fid, phase in plan.phases.items():
         items[fid] = {"dependencies": sorted(phase.dependencies), **phase.conditions}
     for cid, link in plan.criteria.items():
@@ -96,7 +98,10 @@ def check_items(items):
         if not re.fullmatch(r"[RFC][1-9][0-9]*", key):
             raise ValueError(f"Неизвестный ID {key}.")
         if key.startswith("R"):
-            valid = isinstance(value, str) and value
+            valid = (isinstance(value, str) and value or
+                     isinstance(value, dict) and isinstance(value.get("text"), str) and value["text"]
+                     and isinstance(value.get("behavior"), dict)
+                     and value["behavior"].get("kind") in ("technical", "behavior"))
         elif key.startswith("C"):
             valid = (isinstance(value, dict) and isinstance(value.get("text"), str)
                      and value["requirement"].startswith("R") and value["requirement"] in items
@@ -304,6 +309,15 @@ def prepare(plan, records, args):
     if args.scope_head is not None and args.scope_head != h.head:
         plan.issue(1, "scope_head", "Текущая версия не совпадает с заданной контрольной суммой.", path=path)
         return None
+    # Older v3 snapshots contain bare requirement strings. Existing tasks can
+    # adopt decisions explicitly, but cannot drop them in a later revision.
+    classified = any(key.startswith("R") and isinstance(value, dict) for key, value in h.latest.items())
+    # A legacy section with the same name can contain ordinary notes about R1.
+    proposed = any(re.match(r"-\s+R[0-9]+\b", row)
+                   and re.match(r"\s*(?:основной\s+S[0-9]|техническое\s*·)", row.partition("·")[2])
+                   for _, row in plan.sections.get("Поведение", (None, []))[1])
+    if args.init_scope or classified or proposed:
+        plan.check_behavior()
     current = snapshot(plan)
     if args.record_change or args.init_scope:
         if plan.issues:

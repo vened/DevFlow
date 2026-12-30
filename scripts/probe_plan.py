@@ -59,16 +59,25 @@ def finished(ready):
     return re.sub(r"^ready$", "done", ready, flags=re.M).replace("- [ ] ", "- [x] ")
 
 
+def technical(plan):
+    return (plan.replace("devflow:plan-v2", "devflow:plan-v3")
+            + "\n## Поведение\n- R1,R2 · техническое · Проверяем прежний контракт поиска.\n")
+
+
 def probe_scope(script, path, ready, done, evidence):
     """Replan a finished v3 task, then recheck the unchanged C1 out of order."""
     journal = path.with_name("what_done.md")
     journal.write_text("", encoding="utf-8")
     path.write_text(ready.replace("devflow:plan-v2", "devflow:plan-v3"), encoding="utf-8")
+    rejected = invoke(script, path, "--init-scope", "--source", "Проба пропуска", code=1)
+    if not any(i["code"] == "behavior_required" for i in rejected["issues"]) or path.with_name("scope.jsonl").exists():
+        raise SystemExit("Зафиксирована постановка без решения о поведении")
+    path.write_text(technical(ready), encoding="utf-8")
     scope = invoke(script, path, "--init-scope", "--source", "Учебное задание из справки")["scope"]
     if scope["revision"] != 1 or not path.with_name("scope.jsonl").is_file():
         raise SystemExit(f"{script} — исходный снимок v3 не создан")
 
-    done = done.replace("devflow:plan-v2", "devflow:plan-v3")
+    done = technical(done)
     path.write_text(done, encoding="utf-8")
     journal.write_text(evidence, encoding="utf-8")
     invoke(script, path, "--complete", "--scope-head", scope["head"])
@@ -122,8 +131,7 @@ def probe_scope(script, path, ready, done, evidence):
 
 def probe_run(plugin, path, ready, partial):
     script = plugin / VALIDATOR
-    ready = (ready.replace("devflow:plan-v2", "devflow:plan-v3")
-             .replace("C2 · R1 · F2 — ", "C2 · R1 · F2 — [run] "))
+    ready = technical(ready).replace("C2 · R1 · F2 — ", "C2 · R1 · F2 — [run] ")
     path.write_text(ready, encoding="utf-8")
     journal = path.with_name("what_done.md")
     journal.write_text("", encoding="utf-8")
@@ -180,15 +188,19 @@ def probe_behavior(plugin):
         sample = re.search(r"^```markdown\n(.*?)^```$", skill, re.M | re.S)
         if not sample or "[run] " not in sample[1]:
             raise SystemExit("Нужен пример v3 с [run] в planning")
-        path.write_text(sample[1].replace("[run] ", "[run] [S1] "), encoding="utf-8")
+        path.write_text(sample[1], encoding="utf-8")
         feature = root / "docs/behavior/search.feature"
         feature.parent.mkdir()
-        feature.write_text("Feature: Search\n  @S1\n  Scenario: Find\n    Then one match\n", encoding="utf-8")
+        guide = (plugin / PLANNING / "references/behavior.md").read_text(encoding="utf-8")
+        example = re.search(r"^```gherkin\n(.*?)^```$", guide, re.M | re.S)
+        if not example or "@S1" not in example[1]:
+            raise SystemExit("Нужен связанный пример Gherkin из справки")
+        feature.write_text(example[1], encoding="utf-8")
         command = [sys.executable, "-I", "-B", plugin / VALIDATOR, path, "--json", "--brief"]
         first = subprocess.check_output([*command, "--init-scope", "--source", "Проба ZIP"], cwd=root, timeout=10)
         if json.loads(first)["open"] != ["C1"]:
             raise SystemExit("Проверьте краткий отчёт v3")
-        feature.write_text(feature.read_text(encoding="utf-8").replace("one", "no"), encoding="utf-8")
+        feature.write_text(example[1] + "    И список пуст\n", encoding="utf-8")
         check = subprocess.run(command, cwd=root, capture_output=True, timeout=10)
         if check.returncode != 1 or json.loads(check.stdout)["issues"][0]["code"] != "scope_drift":
             raise SystemExit("Не замечена подмена связанного сценария")

@@ -118,6 +118,7 @@ def _scenarios(node, path, language, parents=()):
             content = _canonical([*parents, header, scenario])
             data = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             yield sid, {"file": path.as_posix(), "line": line, "name": scenario["name"],
+                        "outcome": any(step.get("keywordType") == "Outcome" for step in scenario["steps"]),
                         "hash": hashlib.sha256(data.encode("utf-8")).hexdigest()}
 
 

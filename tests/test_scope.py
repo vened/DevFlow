@@ -11,7 +11,9 @@ from test_final_checks import READY
 from test_plan import PLAN, SCRIPT
 
 
-V3 = V2.replace("plan-v2", "plan-v3").replace("Найти текст", "По C3 — Найти текст")
+BASE_V3 = V2.replace("plan-v2", "plan-v3").replace("Найти текст", "По C3 — Найти текст")
+V3 = BASE_V3.replace("## Требования", "## Поведение\n- R1,R2 · техническое · "
+                     "Проверяем прежние контракты хранения и поиска.\n\n## Требования")
 INIT = ("--init-scope", "--source", "Постановка №42")
 RECORD = ("--record-change", "--source", "Решение владельца №43", "--reason", "Изменился формат")
 EDIT = V3.replace("Файл в UTF-8.", "Файл в UTF-16.")
@@ -26,7 +28,8 @@ def finish(plan):
 
 def without_search(plan):
     """Drop requirement R2, the entire phase F2 and C3. Keep valid links."""
-    first_phase = plan.split("### F2.")[0].replace("- R2 — Поиск по тексту.\n", "")
+    first_phase = (plan.split("### F2.")[0].replace("- R2 — Поиск по тексту.\n", "")
+                   .replace("R1,R2 ·", "R1 ·"))
     criteria = plan[plan.index("## Критерии приёмки"):plan.index("- [ ] C3")]
     return first_phase + criteria + "\n## Финальные проверки\n- [ ] По C1 — Прочитать файл.\n"
 
@@ -209,6 +212,7 @@ class ScopeTest(ScopeCli):
     def test_new_requirement_cannot_arrive_already_proven(self):
         self.cli(V3, *INIT)
         added = (V3.replace("## Фазы", "- R3 — Записать автора.\n\n## Фазы")
+                 .replace("R1,R2 ·", "R1,R2,R3 ·")
                  .replace("Основание — R1", "Основание — R1, R3")
                  .replace("## Финальные", "- [ ] C4 · R3 · F1 — Имя автора сохранено.\n\n## Финальные"))
         proof = "- Доказательство C4 · R3 · F1 · v2 · pass — Прочитать файл → Имя автора найдено.\n"

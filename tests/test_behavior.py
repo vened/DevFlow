@@ -7,9 +7,11 @@ import tempfile
 import unittest
 
 from test_catalog import FEATURE, RU
-from test_scope import INIT, LOG, RECORD, SCRIPT, V3, finish
+from test_scope import BASE_V3, INIT, LOG, RECORD, SCRIPT, V3, finish
 
-LINKED = V3.replace("Файл в UTF-8.", "[S2,S3] Файл в UTF-8.").replace("Слово найдено.", "[S1] Слово найдено.")
+LINKED = (BASE_V3.replace("Файл в UTF-8.", "[S2,S3] Файл в UTF-8.").replace("Слово найдено.", "[S1] Слово найдено.")
+          + "\n## Поведение\n- R1 · основной S2 · отказы S3\n"
+            "- R2 · основной S1 · без отказов · Сброс локального фильтра всегда доступен.\n")
 
 
 class BehaviorPlan(unittest.TestCase):
